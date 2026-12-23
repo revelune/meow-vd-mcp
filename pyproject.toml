@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meow-vd-mcp"
+version = "0.1.0"
+description = "Android Virtual Display MCP Service with HITL Filesystem Sandbox, Shell Runner, Studio Web UI, and Cloudflare Tunnel"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "starlette>=0.38.0,<1.20.0",
+    "uvicorn>=0.30.0,<1.0.0",
+    "websockets>=13.0,<19.0",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.23.0",
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+meow-vd-mcp = "server.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["server*"]

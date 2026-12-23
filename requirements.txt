@@ -1,0 +1,5 @@
+# Pure-Python Termux & ARM64 friendly runtime dependencies (zero Rust/pydantic-core required)
+starlette>=0.38.0
+uvicorn>=0.30.0
+websockets>=13.0
+pillow>=10.0.0

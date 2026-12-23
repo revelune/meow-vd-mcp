@@ -1,0 +1,20 @@
+Meow-VD-MCP (Android Virtual Display MCP Service)
+Copyright (c) 2026 revelune
+
+Licensed under the Apache License, Version 2.0 (the "License").
+You may not use this file except in compliance with the License.
+
+Architectural Acknowledgements & References:
+- Aliothmoon/MAA-Meow (https://github.com/Aliothmoon/MAA-Meow)
+  Licensed under AGPL-3.0.
+  Architectural inspiration only (dual Legacy DisplayManager + Android 14+ VDM
+  virtual display backend design, tiered flag fallbacks, HyperOS/Android 15-17
+  compatibility guardrails, background activity repinning, and UID 2000 shell
+  privilege demotion patterns). No AGPL-3.0 source code was copied into this
+  repository; all implementations are clean-room originals.
+
+- Genymobile/scrcpy (https://github.com/Genymobile/scrcpy)
+  Copyright (C) 2018 Genymobile
+  Licensed under the Apache License, Version 2.0.
+  Referenced for headless Android app_process context initialization and
+  reflection-based hidden API invocation patterns.

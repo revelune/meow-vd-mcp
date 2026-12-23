@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.dex
+vd-launcher-arm64
+.meow-vd-mcp/
+*.token
+*.log
+audit.jsonl
+.DS_Store
