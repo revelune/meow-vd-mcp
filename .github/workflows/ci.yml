@@ -79,10 +79,12 @@ jobs:
           flutter analyze --no-fatal-infos
           flutter test
       - name: Restore fixed debug keystore
-        if: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 != '' }}
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
-        run: echo "$KEYSTORE_B64" | base64 -d > android/app/debug.keystore
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android/app/debug.keystore
+          fi
       - name: Build Android ARM64 APK
         run: |
           flutter build apk --release --target-platform android-arm64
