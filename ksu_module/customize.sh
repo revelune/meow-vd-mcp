@@ -7,13 +7,12 @@ SKIPUNZIP=0
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 set_perm "$MODPATH/service.sh"      0 0 0755
 set_perm "$MODPATH/uninstall.sh"    0 0 0755
-set_perm "$MODPATH/config.env"      0 0 0644
+set_perm "$MODPATH/config.sh"       0 0 0644
 
-OLD_CFG="/data/adb/modules/meow_vd_enhance/config.env"
+OLD_CFG="/data/adb/modules/meow_vd_enhance/config.sh"
 if [ -f "$OLD_CFG" ]; then
-  cp -f "$OLD_CFG" "$MODPATH/config.env"
-  ui_print "[*] Preserved existing config.env"
+  cp -f "$OLD_CFG" "$MODPATH/config.sh"
+  ui_print "[*] Preserved existing config.sh"
 fi
 
-ui_print "[*] Meow VD Enhancement installed."
-ui_print "[*] Edit /data/adb/modules/meow_vd_enhance/config.env to toggle boot auto-start."
+ui_print "[*] Edit /data/adb/modules/meow_vd_enhance/config.sh to enable boot auto-start."

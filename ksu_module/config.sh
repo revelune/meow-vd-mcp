@@ -1,8 +1,7 @@
-# 1 = auto-start /data/local/tmp/vd-daemon.dex on boot (UID 2000)
+# User-editable KernelSU module toggles
 AUTO_START_DAEMON=0
 DISABLE_PHANTOM_KILLER=1
 WHITELIST_DOZE=1
-WHITELIST_HYPEROS_MILLET=1
 LISTEN=127.0.0.1:18765
 DEX_PATH=/data/local/tmp/vd-daemon.dex
 LAUNCHER_BIN=/data/local/tmp/vd-launcher-arm64

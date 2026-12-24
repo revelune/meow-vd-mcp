@@ -1,3 +1,2 @@
-# Intentionally empty by default (principle of least privilege).
-# vd-daemon.dex runs as UID 2000 (shell) via vd-launcher-arm64 / su 2000,
-# which already has the needed shell permissions without weakening SELinux.
+# Intentionally empty by default (least privilege).
+# vd-daemon runs as UID 2000 (shell) without weakening SELinux.

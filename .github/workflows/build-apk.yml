@@ -1,93 +1,101 @@
-name: Build Flutter APK & KSU Module
+name: Build Android APK (Miuix Native) & KSU Module
 
 on:
   push:
     branches: [main]
     paths:
-      - "flutter_app/**"
+      - "android_app/**"
       - "daemon/**"
+      - "launcher/**"
       - "ksu_module/**"
-  pull_request:
-    paths:
-      - "flutter_app/**"
-      - "daemon/**"
-      - "ksu_module/**"
+      - ".github/workflows/build-apk.yml"
   workflow_dispatch:
 
 jobs:
-  build-flutter-apk:
+  build-android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-      - name: Compile & bundle vd-daemon.dex into Flutter assets
-        run: |
-          ANDROID_JAR=$(ls -d "${ANDROID_HOME}/platforms/android-"*/android.jar | sort -V | tail -n 1)
-          D8_BIN=$(ls -d "${ANDROID_HOME}/build-tools/"*/d8 | sort -V | tail -n 1)
-          mkdir -p build/classes build/dist flutter_app/assets
-          javac --release 11 \
-            -cp "${ANDROID_JAR}" \
-            -d build/classes \
-            daemon/src/com/meowvd/daemon/*.java
-          "${D8_BIN}" \
-            --release --min-api 28 \
-            --lib "${ANDROID_JAR}" \
-            --output build/dist \
-            $(find build/classes -name '*.class')
-          cp build/dist/classes.dex flutter_app/assets/vd-daemon.dex
-          ls -lh flutter_app/assets/vd-daemon.dex
-      - name: Bundle cloudflared-linux-arm64 into jniLibs
-        run: |
-          mkdir -p flutter_app/android/app/src/main/jniLibs/arm64-v8a
-          curl -fsSL -o flutter_app/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
-          chmod 755 flutter_app/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
-          ls -lh flutter_app/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-      - name: Fetch Dart dependencies
-        working-directory: flutter_app
-        run: flutter pub get
-      - name: Analyze & test Flutter app
-        working-directory: flutter_app
-        run: |
-          flutter analyze --no-fatal-infos
-          flutter test
-      - name: Restore fixed debug keystore
-        working-directory: flutter_app
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
-        run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > android/app/debug.keystore
-          fi
-      - name: Build Standalone Android ARM64 APK
-        working-directory: flutter_app
-        run: |
-          flutter build apk --release --target-platform android-arm64
-          cp build/app/outputs/flutter-apk/app-release.apk ../meow-vd-studio-arm64.apk
-      - name: Upload Flutter APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: meow-vd-studio-apk
-          path: meow-vd-studio-arm64.apk
+          java-version: "21"
 
-  build-ksu-module:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Package optional KernelSU enhancement module
+      - name: Setup Android SDK (API 36 & 37.0 + Build-Tools + NDK)
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platforms & NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
+
+      - name: Build vd-daemon.dex into android_app assets
+        run: |
+          mkdir -p build/daemon_classes android_app/app/src/main/assets
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          D8="$ANDROID_HOME/build-tools/36.0.0/d8"
+          javac --release 17 -cp "$ANDROID_JAR" -d build/daemon_classes $(find daemon/src -name "*.java")
+          "$D8" --min-api 26 --output android_app/app/src/main/assets $(find build/daemon_classes -name "*.class")
+          mv android_app/app/src/main/assets/classes.dex android_app/app/src/main/assets/vd-daemon.dex
+          ls -lh android_app/app/src/main/assets/vd-daemon.dex
+
+      - name: Compile libvdlauncher.so (16KB page aligned) & bundle libcloudflared.so
+        run: |
+          mkdir -p android_app/app/src/main/jniLibs/arm64-v8a
+          CLANG="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          if [ ! -f launcher/vd_launcher.c ]; then
+            echo "ERROR: Missing launcher/vd_launcher.c" >&2
+            exit 1
+          fi
+          "$CLANG" -O2 -fPIE -pie -Wl,-z,max-page-size=16384 -o android_app/app/src/main/jniLibs/arm64-v8a/libvdlauncher.so launcher/vd_launcher.c
+          curl -fsSL -o android_app/app/src/main/jniLibs/arm64-v8a/libcloudflared.so \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+          chmod 755 android_app/app/src/main/jniLibs/arm64-v8a/*.so
+          ls -lh android_app/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Restore fixed debug keystore for deterministic upgrades
+        env:
+          ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ -n "$ANDROID_DEBUG_KEYSTORE_B64" ]; then
+            echo "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          elif [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkey -v -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Setup Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.5.0
+
+      - name: Run Unit Tests & Build Release APK
+        working-directory: android_app
+        run: |
+          gradle testDebugUnitTest assembleRelease --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk ../meow-vd-studio-arm64.apk
+          ls -lh ../meow-vd-studio-arm64.apk
+
+      - name: Package KernelSU Enhancement Module ZIP
         run: |
           cd ksu_module
-          sed -i 's/\r$//' *.sh *.prop *.env 2>/dev/null || true
+          sed -i 's/\r$//' *.sh *.prop 2>/dev/null || true
           zip -r ../meow-vd-ksu-module.zip . -x "*.DS_Store"
           ls -lh ../meow-vd-ksu-module.zip
-      - name: Upload KernelSU module artifact
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meow-vd-studio-arm64
+          path: meow-vd-studio-arm64.apk
+
+      - name: Upload KernelSU Module Artifact
         uses: actions/upload-artifact@v4
         with:
           name: meow-vd-ksu-module

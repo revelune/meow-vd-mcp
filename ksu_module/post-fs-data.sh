@@ -1,3 +1,3 @@
 #!/system/bin/sh
-# Pre-Zygote stage (10s timeout). Never call setprop/settings/device_config here.
+# Runs before Zygote (10s timeout). Never call setprop here.
 exit 0
