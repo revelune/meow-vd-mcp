@@ -14,7 +14,7 @@ class CloudflaredManager(private val context: Context) {
     @Volatile private var lastError: String = ""
     @Volatile private var metricsPort: Int = 49312
 
-    private val urlRegex = Pattern.compile("https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+    private val urlRegex = Pattern.compile("""https://[a-zA-Z0-9-]+\.trycloudflare\.com""")
 
     fun binaryFile(): File = File(context.applicationInfo.nativeLibraryDir, "libcloudflared.so")
 
@@ -68,7 +68,7 @@ class CloudflaredManager(private val context: Context) {
                 try {
                     p.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { line ->
-                            val m = urlRegex.matcher(line)
+    private val urlRegex = Pattern.compile("""https://[a-zA-Z0-9-]+\.trycloudflare\.com""")
                             if (m.find() && publicUrl.isEmpty()) {
                                 publicUrl = m.group(0) ?: ""
                             }

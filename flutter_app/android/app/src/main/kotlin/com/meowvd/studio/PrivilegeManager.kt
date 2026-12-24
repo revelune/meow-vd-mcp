@@ -203,7 +203,7 @@ class PrivilegeManager(private val context: Context) {
             val cmd = if (File(launcher).exists()) {
                 "pkill -f com.meowvd.daemon.Main 2>/dev/null; chmod 755 $launcher && nohup $launcher /system/bin/sh -c '$appProc' >/data/local/tmp/meow-vd.log 2>&1 &"
             } else {
-                "pkill -f com.meowvd.daemon.Main 2>/dev/null; su 2000 -c "nohup sh -c '$appProc' >/data/local/tmp/meow-vd.log 2>&1 &""
+                "pkill -f com.meowvd.daemon.Main 2>/dev/null; su 2000 -c \"nohup sh -c \'$appProc\' >/data/local/tmp/meow-vd.log 2>&1 &\""
             }
             return try {
                 val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
