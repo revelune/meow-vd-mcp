@@ -25,6 +25,18 @@ android {
         versionName = "1.0.0"
     }
 
+    signingConfigs {
+        debug {
+            def fixedKeystore = file("debug.keystore")
+            if (fixedKeystore.exists()) {
+                storeFile fixedKeystore
+                storePassword "android"
+                keyAlias "androiddebugkey"
+                keyPassword "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             signingConfig = signingConfigs.debug

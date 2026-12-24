@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -31,6 +31,12 @@ jobs:
           "${D8_BIN}" --release --min-api 28 --lib "${ANDROID_JAR}" --output build/dist $(find build/classes -name '*.class')
           mv build/dist/classes.dex build/dist/vd-daemon.dex
           "${NDK_CLANG}" -O2 -Wall -Wextra -o build/dist/vd-launcher-arm64 launcher/vd_launcher.c
+      - name: Restore fixed debug keystore
+        if: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 != '' }}
+        working-directory: flutter_app
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: echo "$KEYSTORE_B64" | base64 -d > android/app/debug.keystore
       - name: Build Flutter Android ARM64 APK
         working-directory: flutter_app
         run: |

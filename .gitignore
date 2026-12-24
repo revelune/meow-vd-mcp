@@ -13,3 +13,7 @@ vd-launcher-arm64
 *.log
 audit.jsonl
 .DS_Store
+
+# Android signing keystores
+*.keystore
+*.jks
