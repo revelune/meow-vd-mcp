@@ -101,7 +101,7 @@ class _TunnelTabState extends State<TunnelTab> {
           'headers': {'Authorization': 'Bearer $tok'},
         });
       default:
-        return 'curl -sS -X POST "$url" \\\n  -H "Authorization: Bearer $tok" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'';
+        return 'curl -sS -X POST "$url" \\\n  -H "Authorization: Bearer $tok" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\'';
     }
   }
 
