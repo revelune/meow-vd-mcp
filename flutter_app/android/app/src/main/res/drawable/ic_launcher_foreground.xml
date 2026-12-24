@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rear virtual-display card (#7CB2FF), offset slightly up-right inside 66x66 safe zone -->
+    <path
+        android:fillColor="#FF7CB2FF"
+        android:pathData="M42,30 L74,30 C77.3,30 80,32.7 80,36 L80,68 C80,71.3 77.3,74 74,74 L42,74 C38.7,74 36,71.3 36,68 L36,36 C36,32.7 38.7,30 42,30 Z" />
+    <!-- Subtle shadow separation under front card -->
+    <path
+        android:fillColor="#240B1B4A"
+        android:pathData="M34,42 L68,42 C71.3,42 74,44.7 74,48 L74,74 C74,77.3 71.3,80 68,80 L34,80 C30.7,80 28,77.3 28,74 L28,48 C28,44.7 30.7,42 34,42 Z" />
+    <!-- Front off-white virtual-display cat card (#F5F9FF) with sharp triangular cat ears -->
+    <path
+        android:fillColor="#FFF5F9FF"
+        android:pathData="M30,45 L33,29 L44,39 L56,39 L67,29 L70,45 L70,71 C70,74.9 66.9,78 63,78 L37,78 C33.1,78 30,74.9 30,71 Z" />
+    <!-- Bold geometric cyan-teal oval eyes (#00B8D4) -->
+    <path
+        android:fillColor="#FF00B8D4"
+        android:pathData="M42.5,52.5 C44.7,52.5 46.5,55.2 46.5,58.5 C46.5,61.8 44.7,64.5 42.5,64.5 C40.3,64.5 38.5,61.8 38.5,58.5 C38.5,55.2 40.3,52.5 42.5,52.5 Z" />
+    <path
+        android:fillColor="#FF00B8D4"
+        android:pathData="M57.5,52.5 C59.7,52.5 61.5,55.2 61.5,58.5 C61.5,61.8 59.7,64.5 57.5,64.5 C55.3,64.5 53.5,61.8 53.5,58.5 C53.5,55.2 55.3,52.5 57.5,52.5 Z" />
+    <!-- Subtle 4-point AI spark near upper-right ear -->
+    <path
+        android:fillColor="#FF00E5FF"
+        android:pathData="M74,24 L75.6,28.4 L80,30 L75.6,31.6 L74,36 L72.4,31.6 L68,30 L72.4,28.4 Z" />
+</vector>

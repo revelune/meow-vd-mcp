@@ -5,6 +5,7 @@ import '../theme/app_theme.dart';
 import '../widgets/approval_banner.dart';
 import 'approvals_tab.dart';
 import 'files_tab.dart';
+import 'hooks_tab.dart';
 import 'screen_tab.dart';
 import 'terminal_tab.dart';
 import 'tunnel_tab.dart';
@@ -26,14 +27,19 @@ class _HomeShellState extends State<HomeShell> {
     '人工审批中心 (HITL)',
     '文件系统与工作区沙箱',
     'Shell 终端与实时审计',
-    'Cloudflare Tunnel & MCP',
+    '公网穿透 & 极速采集',
+    'Hook 测试实验室',
   ];
 
   void _selectTab(int idx) {
     setState(() => _tabIndex = idx);
     if (idx == 1) widget.controller.refreshApprovals();
     if (idx == 3) widget.controller.refreshAudit();
-    if (idx == 4) widget.controller.refreshSystemInfo();
+    if (idx == 4) {
+      widget.controller.refreshSystemInfo();
+      widget.controller.collectFastTunnelInfo();
+    }
+    if (idx == 5) widget.controller.refreshHookEvents();
   }
 
   @override
@@ -47,6 +53,7 @@ class _HomeShellState extends State<HomeShell> {
       FilesTab(controller: c),
       TerminalTab(controller: c),
       TunnelTab(controller: c),
+      HooksTab(controller: c),
     ];
 
     return Scaffold(
@@ -66,15 +73,7 @@ class _HomeShellState extends State<HomeShell> {
             if (wide) ...[
               const SizedBox(width: 10),
               Chip(
-                label: Text('Driver: ${c.driverName}', style: const TextStyle(fontSize: 11.5)),
-                visualDensity: VisualDensity.compact,
-              ),
-              const SizedBox(width: 6),
-              Chip(
-                label: Text(
-                  c.tunnel.isRunning ? 'Tunnel: Live' : 'Tunnel: ${c.tunnel.state}',
-                  style: const TextStyle(fontSize: 11.5),
-                ),
+                label: Text(c.standaloneMode ? '本机独立模式' : 'Driver: ${c.driverName}', style: const TextStyle(fontSize: 11.5)),
                 visualDensity: VisualDensity.compact,
               ),
             ],
@@ -93,6 +92,7 @@ class _HomeShellState extends State<HomeShell> {
               c.refreshSystemInfo();
               c.refreshDiagnostics();
               c.refreshApprovals();
+              c.refreshHookEvents();
             },
           ),
           IconButton(
@@ -143,6 +143,11 @@ class _HomeShellState extends State<HomeShell> {
                   selectedIcon: Icon(Icons.public),
                   label: Text('隧道'),
                 ),
+                const NavigationRailDestination(
+                  icon: Icon(Icons.bug_report_outlined),
+                  selectedIcon: Icon(Icons.bug_report),
+                  label: Text('Hook'),
+                ),
               ],
             ),
           if (wide) const VerticalDivider(width: 1),
@@ -179,6 +184,7 @@ class _HomeShellState extends State<HomeShell> {
                 const NavigationDestination(icon: Icon(Icons.folder_outlined), label: '文件'),
                 const NavigationDestination(icon: Icon(Icons.terminal_outlined), label: '终端'),
                 const NavigationDestination(icon: Icon(Icons.public_outlined), label: '隧道'),
+                const NavigationDestination(icon: Icon(Icons.bug_report_outlined), label: 'Hook'),
               ],
             ),
     );

@@ -1,45 +1,73 @@
-name: Build Flutter APK
+name: Build Flutter APK & KSU Module
 
 on:
   push:
     branches: [main]
     paths:
       - "flutter_app/**"
+      - "daemon/**"
+      - "ksu_module/**"
   pull_request:
     paths:
       - "flutter_app/**"
+      - "daemon/**"
+      - "ksu_module/**"
   workflow_dispatch:
 
 jobs:
   build-flutter-apk:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: flutter_app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
+      - name: Compile & bundle vd-daemon.dex into Flutter assets
+        run: |
+          ANDROID_JAR=$(ls -d "${ANDROID_HOME}/platforms/android-"*/android.jar | sort -V | tail -n 1)
+          D8_BIN=$(ls -d "${ANDROID_HOME}/build-tools/"*/d8 | sort -V | tail -n 1)
+          mkdir -p build/classes build/dist flutter_app/assets
+          javac --release 11 \
+            -cp "${ANDROID_JAR}" \
+            -d build/classes \
+            daemon/src/com/meowvd/daemon/*.java
+          "${D8_BIN}" \
+            --release --min-api 28 \
+            --lib "${ANDROID_JAR}" \
+            --output build/dist \
+            $(find build/classes -name '*.class')
+          cp build/dist/classes.dex flutter_app/assets/vd-daemon.dex
+          ls -lh flutter_app/assets/vd-daemon.dex
+      - name: Bundle cloudflared-linux-arm64 into jniLibs
+        run: |
+          mkdir -p flutter_app/android/app/src/main/jniLibs/arm64-v8a
+          curl -fsSL -o flutter_app/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+          chmod 755 flutter_app/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          ls -lh flutter_app/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
       - name: Fetch Dart dependencies
+        working-directory: flutter_app
         run: flutter pub get
       - name: Analyze & test Flutter app
+        working-directory: flutter_app
         run: |
           flutter analyze --no-fatal-infos
           flutter test
       - name: Restore fixed debug keystore
+        working-directory: flutter_app
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > android/app/debug.keystore
           fi
-      - name: Build Android ARM64 APK
+      - name: Build Standalone Android ARM64 APK
+        working-directory: flutter_app
         run: |
           flutter build apk --release --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk ../meow-vd-studio-arm64.apk
@@ -48,3 +76,19 @@ jobs:
         with:
           name: meow-vd-studio-apk
           path: meow-vd-studio-arm64.apk
+
+  build-ksu-module:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package optional KernelSU enhancement module
+        run: |
+          cd ksu_module
+          sed -i 's/\r$//' *.sh *.prop *.env 2>/dev/null || true
+          zip -r ../meow-vd-ksu-module.zip . -x "*.DS_Store"
+          ls -lh ../meow-vd-ksu-module.zip
+      - name: Upload KernelSU module artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meow-vd-ksu-module
+          path: meow-vd-ksu-module.zip

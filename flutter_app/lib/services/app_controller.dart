@@ -8,7 +8,9 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/models.dart';
 import 'api_client.dart';
+import 'local_mcp_server.dart';
 import 'native_bridge.dart';
+import 'tunnel_info_collector.dart';
 
 class AppController extends ChangeNotifier {
   static const _prefUrl = 'meow_server_url';
@@ -16,9 +18,11 @@ class AppController extends ChangeNotifier {
   static const _prefDark = 'meow_dark_mode';
 
   final ApiClient api = ApiClient(baseUrl: 'http://127.0.0.1:8765', token: '');
+  final LocalMcpServer localServer = LocalMcpServer();
 
   bool darkMode = true;
   bool connected = false;
+  bool standaloneMode = false;
   bool wsLive = false;
   String? lastError;
 
@@ -34,12 +38,15 @@ class AppController extends ChangeNotifier {
   Map<String, dynamic> diagnostics = {};
   List<AppItem> apps = [];
 
-  // Approvals & Audit & Tunnel
+  // Approvals & Audit & Tunnel & Hooks
   int pendingApprovals = 0;
   List<ApprovalItem> approvals = [];
   List<SessionGrant> sessionGrants = [];
   List<AuditEntry> auditEntries = [];
   TunnelStatus tunnel = const TunnelStatus(state: 'stopped', mode: 'quick', publicUrl: '');
+  TunnelFastSnapshot? fastSnapshot;
+  List<Map<String, dynamic>> hookEvents = [];
+  Map<String, dynamic> hookEnv = {};
   Map<String, dynamic> sysInfo = {};
   Map<String, dynamic> androidEnv = {};
 
@@ -57,6 +64,41 @@ class AppController extends ChangeNotifier {
 
     if (api.token.isNotEmpty) {
       await connect(api.baseUrl, api.token, save: false);
+    }
+  }
+
+  Future<void> refreshAndroidEnv() async {
+    androidEnv = await NativeBridge.getDeviceEnv();
+    notifyListeners();
+  }
+
+  Future<bool> requestShizukuPermission() async {
+    final ok = await NativeBridge.requestShizukuPermission();
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    await refreshAndroidEnv();
+    return ok;
+  }
+
+  Future<bool> startStandaloneMode() async {
+    lastError = null;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final tok = api.token.isNotEmpty ? api.token : LocalMcpServer.generateToken();
+      await NativeBridge.startForegroundService();
+      await localServer.start(bearerToken: tok, bindPort: 8765);
+      standaloneMode = true;
+      await prefs.setString(_prefUrl, localServer.baseUrl);
+      await prefs.setString(_prefToken, localServer.token);
+      final ok = await connect(localServer.baseUrl, localServer.token, save: true);
+      if (ok) {
+        await Future.wait([refreshHookEvents(), collectFastTunnelInfo()]);
+      }
+      return ok;
+    } catch (e) {
+      lastError = '独立模式启动失败: $e';
+      notifyListeners();
+      return false;
     }
   }
 
@@ -289,13 +331,60 @@ class AppController extends ChangeNotifier {
       'hostname': hostname,
     });
     tunnel = TunnelStatus.fromJson(res);
+    notifyListeners();
+    // Poll up to 8s (250ms steps) for quicktunnel URL discovery
+    for (var i = 0; i < 16; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await collectFastTunnelInfo();
+      if (fastSnapshot != null && fastSnapshot!.publicUrl.isNotEmpty) {
+        tunnel = TunnelStatus(
+          state: 'running',
+          mode: mode,
+          publicUrl: fastSnapshot!.publicUrl,
+          lastError: tunnel.lastError,
+        );
+        notifyListeners();
+        break;
+      }
+    }
     await refreshSystemInfo();
   }
 
   Future<void> stopTunnel() async {
     final res = await api.postJson('/api/tunnel/stop', {});
     tunnel = TunnelStatus.fromJson(res);
+    fastSnapshot = null;
     await refreshSystemInfo();
+  }
+
+  Future<TunnelFastSnapshot> collectFastTunnelInfo() async {
+    final snap = await TunnelInfoCollector.collect(
+      mcpBaseUrl: api.normalizedBase,
+      fallbackPublicUrl: tunnel.publicUrl,
+    );
+    fastSnapshot = snap;
+    if (snap.publicUrl.isNotEmpty && tunnel.publicUrl.isEmpty) {
+      tunnel = TunnelStatus(
+        state: 'running',
+        mode: tunnel.mode,
+        publicUrl: snap.publicUrl,
+        lastError: tunnel.lastError,
+      );
+    }
+    notifyListeners();
+    return snap;
+  }
+
+  Future<void> refreshHookEvents({String? packageName, String? kind}) async {
+    hookEnv = await NativeBridge.probeHookEnv();
+    hookEvents = await NativeBridge.getHookEvents(packageName: packageName, kind: kind, limit: 100);
+    notifyListeners();
+  }
+
+  Future<void> clearHookEvents() async {
+    await NativeBridge.clearHookEvents();
+    hookEvents = [];
+    notifyListeners();
   }
 
   Future<String> rotateBearerToken() async {
@@ -314,6 +403,7 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     disconnect();
+    localServer.stop();
     super.dispose();
   }
 }

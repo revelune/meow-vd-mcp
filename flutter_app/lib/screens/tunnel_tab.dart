@@ -20,6 +20,7 @@ class _TunnelTabState extends State<TunnelTab> {
   String _tunnelMode = 'quick';
   String _clientTab = 'claude';
   bool _revealToken = false;
+  bool _collecting = false;
   final _cfTokenCtrl = TextEditingController();
   final _cfHostCtrl = TextEditingController();
 
@@ -36,17 +37,34 @@ class _TunnelTabState extends State<TunnelTab> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已复制 $label')));
   }
 
-  String _buildClientConfig() {
+  String _effectiveMcpUrl() {
     final c = widget.controller;
     final base = c.tunnel.publicUrl.isNotEmpty
         ? c.tunnel.publicUrl
-        : (c.sysInfo['effective_base_url']?.toString() ?? c.api.normalizedBase);
-    final url = '$base/mcp';
+        : (c.fastSnapshot?.publicUrl.isNotEmpty == true
+            ? c.fastSnapshot!.publicUrl
+            : (c.sysInfo['effective_base_url']?.toString() ?? c.api.normalizedBase));
+    return '$base/mcp';
+  }
+
+  String _buildClientConfig() {
+    final c = widget.controller;
+    final url = _effectiveMcpUrl();
     final tok = _revealToken ? c.api.token : '<YOUR_BEARER_TOKEN>';
 
     switch (_clientTab) {
       case 'claude':
-        return 'claude mcp add --transport http meow-vd "$url" \\\n  --header "Authorization: Bearer $tok"';
+        return 'claude mcp add --transport http meow-vd "$url" \
+  --header "Authorization: Bearer $tok"';
+      case 'gemini':
+        return const JsonEncoder.withIndent('  ').convert({
+          'mcpServers': {
+            'meow-vd': {
+              'httpUrl': url,
+              'headers': {'Authorization': 'Bearer $tok'},
+            }
+          }
+        });
       case 'cursor':
         return const JsonEncoder.withIndent('  ').convert({
           'mcpServers': {
@@ -84,7 +102,10 @@ class _TunnelTabState extends State<TunnelTab> {
           'headers': {'Authorization': 'Bearer $tok'},
         });
       default:
-        return 'curl -sS -X POST "$url" \\\n  -H "Authorization: Bearer $tok" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\'';
+        return 'curl -sS -X POST "$url" \
+  -H "Authorization: Bearer $tok" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'';
     }
   }
 
@@ -92,12 +113,97 @@ class _TunnelTabState extends State<TunnelTab> {
   Widget build(BuildContext context) {
     final c = widget.controller;
     final t = c.tunnel;
+    final snap = c.fastSnapshot;
+    final mcpUrl = _effectiveMcpUrl();
     final qrTarget = t.publicUrl.isNotEmpty ? t.publicUrl : c.api.normalizedBase;
     final cfgText = _buildClientConfig();
 
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Text('极速信息采集 (<1s)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
+                    const Spacer(),
+                    FilledButton.tonalIcon(
+                      icon: _collecting
+                          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.bolt, size: 18),
+                      label: Text(snap == null ? '立即采集' : '刷新 (${snap.collectedMs}ms)'),
+                      onPressed: _collecting
+                          ? null
+                          : () async {
+                              setState(() => _collecting = true);
+                              await c.collectFastTunnelInfo();
+                              if (mounted) setState(() => _collecting = false);
+                            },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                if (snap != null) ...[
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      Chip(
+                        label: Text('状态: ${snap.ready ? "Ready" : "待连接"}'),
+                        backgroundColor: (snap.ready ? AppTheme.okColor : Colors.grey).withAlpha(35),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      Chip(label: Text('HA 连接: ${snap.haConnections}'), visualDensity: VisualDensity.compact),
+                      Chip(
+                        label: Text('边缘节点: ${snap.edgePops.isEmpty ? "-" : snap.edgePops.join(", ")}'),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      Chip(
+                        label: Text('回环延迟: ${snap.loopbackMs ?? "-"}ms'),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      Chip(label: Text('授权: ${snap.privilegeMode}'), visualDensity: VisualDensity.compact),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      OutlinedButton.icon(
+                        icon: const Icon(Icons.description_outlined, size: 16),
+                        label: const Text('一键复制 Markdown 诊断卡'),
+                        onPressed: () => _copy(
+                          snap.toMarkdown(mcpUrl: mcpUrl, token: c.api.token, revealToken: _revealToken),
+                          'Markdown 诊断卡',
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        icon: const Icon(Icons.data_object, size: 16),
+                        label: const Text('一键复制 JSON 快照'),
+                        onPressed: () => _copy(
+                          const JsonEncoder.withIndent('  ').convert(
+                            snap.toJson(mcpUrl: mcpUrl, token: c.api.token, revealToken: _revealToken),
+                          ),
+                          'JSON 诊断快照',
+                        ),
+                      ),
+                    ],
+                  ),
+                ] else
+                  Text(
+                    '并行查询 cloudflared 本地 /quicktunnel、/ready、/metrics 及设备授权状态，1 秒内汇总公网地址、边缘节点、延迟与所有客户端配置。',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -174,13 +280,13 @@ class _TunnelTabState extends State<TunnelTab> {
                       children: [
                         Expanded(
                           child: SelectableText(
-                            '${t.publicUrl}/mcp',
+                            mcpUrl,
                             style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
                           ),
                         ),
                         IconButton(
                           icon: const Icon(Icons.copy, size: 18),
-                          onPressed: () => _copy('${t.publicUrl}/mcp', '公网 MCP 地址'),
+                          onPressed: () => _copy(mcpUrl, '公网 MCP 地址'),
                         ),
                       ],
                     ),
@@ -195,7 +301,7 @@ class _TunnelTabState extends State<TunnelTab> {
                       child: Text(
                         t.lastError != null && t.lastError!.isNotEmpty
                             ? '状态提示: ${t.lastError}'
-                            : '强制 HTTP/2 + IPv4 + 绕过本地代理（NO_PROXY=127.0.0.1），适配 Termux / Droidspaces / Clash。',
+                            : '内嵌 libcloudflared.so（HTTP/2 + IPv4 + 绕过本地代理 + 系统 CA 证书），免容器直连。',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ),
@@ -251,6 +357,7 @@ class _TunnelTabState extends State<TunnelTab> {
                   children: [
                     for (final item in const [
                       ('claude', 'Claude Code'),
+                      ('gemini', 'Gemini CLI'),
                       ('cursor', 'Cursor'),
                       ('vscode', 'VS Code'),
                       ('opencode', 'OpenCode'),
