@@ -68,7 +68,7 @@ class CloudflaredManager(private val context: Context) {
                 try {
                     p.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { line ->
-    private val urlRegex = Pattern.compile("""https://[a-zA-Z0-9-]+\.trycloudflare\.com""")
+                            val m = urlRegex.matcher(line)
                             if (m.find() && publicUrl.isEmpty()) {
                                 publicUrl = m.group(0) ?: ""
                             }
