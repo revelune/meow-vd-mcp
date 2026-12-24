@@ -56,8 +56,7 @@ class TunnelFastSnapshot {
       '- **Loopback Latency**: ${loopbackMs != null ? "${loopbackMs}ms" : "N/A"} | **Requests**: $totalRequests',
       '- **Cloudflared**: ${cloudflaredVersion.isEmpty ? "embedded" : cloudflaredVersion}',
       '- **Device / Auth**: $deviceModel (API $sdkInt) / `$privilegeMode`',
-    ].join('
-');
+    ].join('\n');
   }
 }
 
@@ -133,8 +132,7 @@ class TunnelInfoCollector {
       var totalReq = 0;
       var cfVer = '';
       if (metricsBody != null) {
-        for (final line in metricsBody.split('
-')) {
+        for (final line in metricsBody.split('\n')) {
           if (line.startsWith('#') || line.trim().isEmpty) continue;
           if (line.startsWith('cloudflared_tunnel_ha_connections ')) {
             haConns = double.tryParse(line.split(' ').last)?.toInt() ?? haConns;

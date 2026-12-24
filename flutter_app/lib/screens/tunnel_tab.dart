@@ -54,8 +54,7 @@ class _TunnelTabState extends State<TunnelTab> {
 
     switch (_clientTab) {
       case 'claude':
-        return 'claude mcp add --transport http meow-vd "$url" \
-  --header "Authorization: Bearer $tok"';
+        return 'claude mcp add --transport http meow-vd "$url" \\\n  --header "Authorization: Bearer $tok"';
       case 'gemini':
         return const JsonEncoder.withIndent('  ').convert({
           'mcpServers': {
@@ -102,10 +101,7 @@ class _TunnelTabState extends State<TunnelTab> {
           'headers': {'Authorization': 'Bearer $tok'},
         });
       default:
-        return 'curl -sS -X POST "$url" \
-  -H "Authorization: Bearer $tok" \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'';
+        return 'curl -sS -X POST "$url" \\\n  -H "Authorization: Bearer $tok" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'';
     }
   }
 

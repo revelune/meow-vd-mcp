@@ -172,8 +172,7 @@ class LocalMcpServer {
       final res = await NativeBridge.execPrivileged('pm list packages -3');
       final apps = <Map<String, dynamic>>[];
       if (res['ok'] == true && res['output'] is String) {
-        for (final line in (res['output'] as String).split('
-')) {
+        for (final line in (res['output'] as String).split('\n')) {
           final pkg = line.replaceFirst('package:', '').trim();
           if (pkg.isEmpty) continue;
           if (query.isNotEmpty && !pkg.toLowerCase().contains(query)) continue;
