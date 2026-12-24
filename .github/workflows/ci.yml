@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: python3 -m pip install -r requirements.txt
+      - name: Run unit & integration tests
+        run: python3 -m unittest discover -s tests -v
+
+  build-android-artifacts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate Android SDK, d8, and NDK
+        id: sdk
+        run: |
+          ANDROID_JAR=$(ls -d "${ANDROID_HOME}/platforms/android-"*/android.jar | sort -V | tail -n 1)
+          D8_BIN=$(ls -d "${ANDROID_HOME}/build-tools/"*/d8 | sort -V | tail -n 1)
+          NDK_CLANG=$(ls -d "${ANDROID_HOME}/ndk/"*/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang | sort -V | tail -n 1)
+          echo "android_jar=${ANDROID_JAR}" >> "$GITHUB_OUTPUT"
+          echo "d8_bin=${D8_BIN}" >> "$GITHUB_OUTPUT"
+          echo "ndk_clang=${NDK_CLANG}" >> "$GITHUB_OUTPUT"
+      - name: Compile vd-daemon.dex (pure Java, zero hidden-API stubs)
+        run: |
+          mkdir -p build/classes build/dist
+          javac --release 11 \
+            -cp "${{ steps.sdk.outputs.android_jar }}" \
+            -d build/classes \
+            daemon/src/com/meowvd/daemon/*.java
+          "${{ steps.sdk.outputs.d8_bin }}" \
+            --release --min-api 28 \
+            --lib "${{ steps.sdk.outputs.android_jar }}" \
+            --output build/dist \
+            $(find build/classes -name '*.class')
+          mv build/dist/classes.dex build/dist/vd-daemon.dex
+      - name: Compile vd-launcher-arm64 (NDK)
+        run: |
+          "${{ steps.sdk.outputs.ndk_clang }}" -O2 -Wall -Wextra \
+            -o build/dist/vd-launcher-arm64 launcher/vd_launcher.c
+      - name: Upload daemon artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-daemon-artifacts
+          path: |
+            build/dist/vd-daemon.dex
+            build/dist/vd-launcher-arm64
+
+  build-flutter-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: flutter_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Fetch Dart dependencies
+        run: flutter pub get
+      - name: Analyze & test Flutter app
+        run: |
+          flutter analyze
+          flutter test
+      - name: Build Android ARM64 APK
+        run: |
+          flutter build apk --release --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk ../meow-vd-studio-arm64.apk
+      - name: Upload Flutter APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meow-vd-studio-apk
+          path: meow-vd-studio-arm64.apk
