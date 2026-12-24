@@ -230,10 +230,10 @@ class CloudflaredManager(context: Context) {
 
             val cacheHome = File(appContext.cacheDir, "cf_home").apply { mkdirs() }
             return@withContext try {
-                // Redirect output to DISCARD so cloudflared never deadlocks on a full 64KB OS pipe buffer
+                // Redirect output to /dev/null so cloudflared never deadlocks on a full 64KB OS pipe buffer
                 val pb = ProcessBuilder(args)
                     .redirectErrorStream(true)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectOutput(ProcessBuilder.Redirect.to(File("/dev/null")))
                 val env = pb.environment()
                 env["TUNNEL_TOKEN"] = validation.cleanToken
                 env["SSL_CERT_DIR"] = "/system/etc/security/cacerts"

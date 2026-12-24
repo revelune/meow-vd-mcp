@@ -83,7 +83,7 @@ class MeowShellService : IMeowShellService.Stub() {
                 safeListen
             )
                 .redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectOutput(ProcessBuilder.Redirect.to(File("/dev/null")))
             pb.environment()["CLASSPATH"] = effectiveDex
             daemonProcess = pb.start()
             true
@@ -105,8 +105,8 @@ class MeowShellService : IMeowShellService.Stub() {
             daemonProcess = null
             runCatching {
                 ProcessBuilder("/system/bin/pkill", "-f", "[c]om.meowvd.daemon.Main")
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .redirectOutput(ProcessBuilder.Redirect.to(File("/dev/null")))
+                    .redirectError(ProcessBuilder.Redirect.to(File("/dev/null")))
                     .start()
                     .waitFor(3, TimeUnit.SECONDS)
             }
