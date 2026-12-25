@@ -62,10 +62,11 @@ fun SettingsTab(
         }
     }
 
-    val resPresets = listOf("720 × 1280 (均衡)", "1080 × 2400 (高清)", "540 × 960 (轻量)")
-    val resSelectedIdx = when (uiState.settings.vdWidth) {
-        1080 -> 1
-        540 -> 2
+    val resPresets = listOf("720 × 1280 (竖屏均衡)", "1080 × 2400 (竖屏高清)", "540 × 960 (竖屏轻量)", "1280 × 720 (横屏均衡)")
+    val resSelectedIdx = when {
+        uiState.settings.vdWidth > uiState.settings.vdHeight -> 3
+        uiState.settings.vdWidth == 1080 -> 1
+        uiState.settings.vdWidth == 540 -> 2
         else -> 0
     }
 
@@ -114,6 +115,20 @@ fun SettingsTab(
                         onCheckedChange = { actions.onAutoRequestShizukuChange(it) },
                         title = "启动时自动请求 Shizuku 授权",
                         summary = "内置防弹窗循环保护，拒绝后不会反复打扰"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        checked = uiState.settings.autoStartOnBoot,
+                        onCheckedChange = { actions.onAutoStartOnBootChange(it) },
+                        title = "开机自动启动保活服务",
+                        summary = "重启或更新应用后自动拉起后台前台服务（需开启系统自启动）"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        checked = uiState.settings.autoStartMcp,
+                        onCheckedChange = { actions.onAutoStartMcpChange(it) },
+                        title = "打开应用时自动启动 MCP 服务",
+                        summary = "若同时开启隧道自动启动，启动后将一键恢复公网接入"
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
@@ -176,14 +191,21 @@ fun SettingsTab(
                     OverlayDropdownPreference(
                         items = resPresets,
                         selectedIndex = resSelectedIdx,
-                        title = "分辨率预设",
+                        title = "分辨率预设（运行中实时生效）",
                         onSelectedIndexChange = { idx ->
                             when (idx) {
                                 1 -> actions.onUpdateResolution(1080, 2400, 400)
                                 2 -> actions.onUpdateResolution(540, 960, 200)
+                                3 -> actions.onUpdateResolution(1280, 720, 240)
                                 else -> actions.onUpdateResolution(720, 1280, 240)
                             }
                         }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "切换横竖屏方向",
+                        summary = if (uiState.display.width > uiState.display.height) "当前：横屏 (${uiState.display.width}×${uiState.display.height})" else "当前：竖屏 (${uiState.display.width}×${uiState.display.height})",
+                        onClick = { actions.onRotateVirtualDisplay() }
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     OverlayDropdownPreference(

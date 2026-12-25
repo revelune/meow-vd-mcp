@@ -10,23 +10,46 @@ import android.os.Build;
 import android.util.SparseArray;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Manages app discovery, fullscreen launch on virtual display, 3-tier app pinning,
+ * Manages app discovery, fullscreen launch on virtual display, active task-escape prevention
+ * (pre-launch migration + post-launch escort + continuous pin watchdog),
  * and multi-display accessibility UI hierarchy dumping.
  */
 public final class AppAndUiController {
+    private static final long LAUNCH_ESCORT_WINDOW_MS = 4_000L;
+
     private final Context context;
     private final Set<String> pinnedPackages = new HashSet<>();
+    private final Map<String, Long> launchingEscortUntil = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService watchdogExec;
+    private volatile int activeVirtualDisplayId = -1;
 
     public AppAndUiController(Context context) {
         this.context = context;
+        this.watchdogExec = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "meow-vd-pin-watchdog");
+            t.setDaemon(true);
+            return t;
+        });
+        this.watchdogExec.scheduleAtFixedRate(this::enforceTaskContainment, 1200, 1200, TimeUnit.MILLISECONDS);
+    }
+
+    public void setActiveDisplayId(int displayId) {
+        this.activeVirtualDisplayId = displayId;
     }
 
     public JSONArray listApps(String query, boolean includeSystem, int limit) {
@@ -62,9 +85,20 @@ public final class AppAndUiController {
 
     public boolean launchApp(int displayId, String packageName, String activity, boolean forceStopFirst, boolean excludeFromRecents) {
         if (displayId <= 0 || packageName == null || packageName.isEmpty()) return false;
+        this.activeVirtualDisplayId = displayId;
+
         if (forceStopFirst) {
             HiddenApi.runShellCmd("am", "force-stop", packageName);
+        } else {
+            // Pull any existing task of this package off the main display BEFORE launching
+            // so singleTask/affinity-reusing apps do not pop up on display 0.
+            pullPackageTasksToDisplay(packageName, displayId);
         }
+
+        // Guard against Splash->Main Activity escapes during startup.
+        launchingEscortUntil.put(packageName, System.currentTimeMillis() + LAUNCH_ESCORT_WINDOW_MS);
+
+        boolean launched = false;
         try {
             PackageManager pm = context.getPackageManager();
             Intent launch = null;
@@ -83,16 +117,173 @@ public final class AppAndUiController {
                 opts.setLaunchDisplayId(displayId);
                 HiddenApi.setLaunchWindowingModeFullscreen(opts);
                 context.startActivity(launch, opts.toBundle());
-                return true;
+                launched = true;
             }
         } catch (Throwable ignored) {}
-        // Reliable shell fallback: am start --display <id> --windowingMode 1
-        String comp = (activity != null && !activity.isEmpty()) ? (packageName + "/" + activity) : packageName;
-        String out = HiddenApi.runShellCmd(
-            "am", "start", "--display", String.valueOf(displayId),
-            "--windowingMode", "1", "-n", comp
-        );
-        return !out.contains("Error");
+
+        if (!launched) {
+            // Reliable shell fallback: resolve launchable component when activity is omitted.
+            String out;
+            if (activity != null && !activity.isEmpty()) {
+                String comp = packageName + "/" + activity;
+                out = HiddenApi.runShellCmd(
+                    "am", "start", "--display", String.valueOf(displayId),
+                    "--windowingMode", "1", "-n", comp
+                );
+            } else {
+                out = HiddenApi.runShellCmd(
+                    "am", "start", "--display", String.valueOf(displayId),
+                    "--windowingMode", "1",
+                    "-a", Intent.ACTION_MAIN,
+                    "-c", Intent.CATEGORY_LAUNCHER,
+                    "-p", packageName
+                );
+            }
+            launched = !out.contains("Error");
+        }
+
+        if (launched) {
+            // Fast follow-up pulls right after launch (handles Splash -> Main jumps).
+            schedulePostLaunchEscort(packageName, displayId);
+        }
+        return launched;
+    }
+
+    private void schedulePostLaunchEscort(String packageName, int displayId) {
+        long[] delaysMs = new long[]{250L, 750L, 1500L};
+        for (long d : delaysMs) {
+            try {
+                watchdogExec.schedule(() -> pullPackageTasksToDisplay(packageName, displayId), d, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void enforceTaskContainment() {
+        int displayId = this.activeVirtualDisplayId;
+        if (displayId <= 0) return;
+        long now = System.currentTimeMillis();
+        Set<String> targets = new HashSet<>();
+        synchronized (pinnedPackages) {
+            targets.addAll(pinnedPackages);
+        }
+        for (Map.Entry<String, Long> e : launchingEscortUntil.entrySet()) {
+            if (e.getValue() >= now) {
+                targets.add(e.getKey());
+            } else {
+                launchingEscortUntil.remove(e.getKey());
+            }
+        }
+        if (targets.isEmpty()) return;
+        for (String pkg : targets) {
+            pullPackageTasksToDisplay(pkg, displayId);
+        }
+    }
+
+    /**
+     * Moves any root task belonging to packageName that escaped to another display back onto targetDisplayId.
+     * Uses IActivityTaskManager reflection (Android 10-17) with shell fallback.
+     */
+    public int pullPackageTasksToDisplay(String packageName, int targetDisplayId) {
+        if (packageName == null || packageName.isEmpty() || targetDisplayId <= 0) return 0;
+        int moved = 0;
+        try {
+            Object atm = getActivityTaskManager();
+            if (atm == null) return 0;
+            List<?> tasks = getAllRootTaskInfos(atm);
+            if (tasks == null) return 0;
+            Method moveMethod = findMoveRootTaskMethod(atm.getClass());
+            if (moveMethod == null) return 0;
+
+            for (Object info : tasks) {
+                if (info == null) continue;
+                int taskDisplayId = readIntField(info, "displayId", -1);
+                if (taskDisplayId == targetDisplayId || taskDisplayId < 0) continue;
+                String pkg = extractTaskPackage(info);
+                if (!packageName.equals(pkg)) continue;
+                int taskId = readIntField(info, "taskId", -1);
+                if (taskId <= 0) continue;
+                try {
+                    moveMethod.invoke(atm, taskId, targetDisplayId);
+                    moved++;
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return moved;
+    }
+
+    private Object getActivityTaskManager() {
+        try {
+            Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+            return atmCls.getMethod("getService").invoke(null);
+        } catch (Throwable ignored) {
+            try {
+                Class<?> sm = Class.forName("android.os.ServiceManager");
+                Object binder = sm.getMethod("getService", String.class).invoke(null, "activity_task");
+                Class<?> stub = Class.forName("android.app.IActivityTaskManager$Stub");
+                return stub.getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder);
+            } catch (Throwable ignored2) {
+                return null;
+            }
+        }
+    }
+
+    private List<?> getAllRootTaskInfos(Object atm) {
+        String[] candidates = new String[]{"getAllRootTaskInfos", "getAllStackInfos"};
+        for (String name : candidates) {
+            try {
+                Object res = atm.getClass().getMethod(name).invoke(atm);
+                if (res instanceof List<?>) return (List<?>) res;
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private Method findMoveRootTaskMethod(Class<?> cls) {
+        String[] candidates = new String[]{"moveRootTaskToDisplay", "moveStackToDisplay"};
+        for (String name : candidates) {
+            try {
+                return cls.getMethod(name, int.class, int.class);
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private String extractTaskPackage(Object taskInfo) {
+        try {
+            Object top = readObjectField(taskInfo, "topActivity");
+            if (top != null) {
+                Object pkg = top.getClass().getMethod("getPackageName").invoke(top);
+                if (pkg instanceof String && !((String) pkg).isEmpty()) return (String) pkg;
+            }
+            Object base = readObjectField(taskInfo, "baseActivity");
+            if (base != null) {
+                Object pkg = base.getClass().getMethod("getPackageName").invoke(base);
+                if (pkg instanceof String && !((String) pkg).isEmpty()) return (String) pkg;
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private int readIntField(Object obj, String fieldName, int def) {
+        try {
+            Field f = obj.getClass().getField(fieldName);
+            return f.getInt(obj);
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    private Object readObjectField(Object obj, String fieldName) {
+        try {
+            Field f = obj.getClass().getField(fieldName);
+            return f.get(obj);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public void close() {
+        watchdogExec.shutdownNow();
     }
 
     public void setPinned(String packageName, boolean pinned) {

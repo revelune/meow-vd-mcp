@@ -56,11 +56,18 @@ class McpServerEngineTest {
                                     writeJson(out, """{"id":$id,"result":{"uid":2000,"sdk_int":36,"width":720,"height":1280}}""")
                                 }
                                 "display.screenshot" -> {
-                                    writeJson(out, """{"width":720,"height":1280,"rotation":0,"format":"jpeg"}""")
+                                    writeJson(out, """{"width":360,"height":640,"display_width":720,"display_height":1280,"rotation":0,"format":"jpeg"}""")
                                     out.writeInt(1 + fakeJpeg.size)
                                     out.writeByte(VdDaemonClient.TYPE_BIN.toInt())
                                     out.write(fakeJpeg)
                                     out.flush()
+                                }
+                                "display.set_mode" -> {
+                                    val w = reqObj["params"]?.jsonObject?.get("width")?.jsonPrimitive?.int ?: 1280
+                                    val h = reqObj["params"]?.jsonObject?.get("height")?.jsonPrimitive?.int ?: 720
+                                    val dpi = reqObj["params"]?.jsonObject?.get("dpi")?.jsonPrimitive?.int ?: 240
+                                    val rot = reqObj["params"]?.jsonObject?.get("rotation")?.jsonPrimitive?.int ?: 90
+                                    writeJson(out, """{"id":$id,"result":{"ok":true,"resized":true,"width":$w,"height":$h,"dpi":$dpi,"rotation":$rot}}""")
                                 }
                                 "input.tap", "input.swipe", "input.keys", "input.text" -> {
                                     writeJson(out, """{"id":$id,"result":{"ok":true,"method":"$method"}}""")
@@ -182,6 +189,20 @@ class McpServerEngineTest {
                 .jsonObject["text"]!!.jsonPrimitive.content
             val cancelObj = json.parseToJsonElement(cancelText).jsonObject
             assertTrue(cancelObj["aborted"]!!.jsonPrimitive.boolean)
+
+            // 7. Live resize & rotation via display_set_mode updates cached logical dimensions
+            val modeResp = postMcp(
+                port = mcpPort,
+                token = token,
+                payload = """{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"display_set_mode","arguments":{"width":1280,"height":720,"dpi":240,"rotation":90}}}"""
+            )
+            val modeText = modeResp["result"]!!.jsonObject["content"]!!.jsonArray[0]
+                .jsonObject["text"]!!.jsonPrimitive.content
+            val modeObj = json.parseToJsonElement(modeText).jsonObject
+            assertTrue(modeObj["resized"]!!.jsonPrimitive.boolean)
+            assertEquals(1280, modeObj["width"]!!.jsonPrimitive.int)
+            assertEquals(720, modeObj["height"]!!.jsonPrimitive.int)
+            assertEquals(90, modeObj["rotation"]!!.jsonPrimitive.int)
         } finally {
             running.set(false)
             engine.stop()

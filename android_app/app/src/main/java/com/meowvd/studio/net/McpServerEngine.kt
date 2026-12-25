@@ -397,8 +397,16 @@ class McpServerEngine(
                     val res = daemon.setDisplayMode(
                         rotation = args["rotation"]?.jsonPrimitive?.intOrNull,
                         screenOff = args["screen_off"]?.jsonPrimitive?.booleanOrNull,
-                        keepAwake = args["keep_awake"]?.jsonPrimitive?.booleanOrNull
+                        keepAwake = args["keep_awake"]?.jsonPrimitive?.booleanOrNull,
+                        width = args["width"]?.jsonPrimitive?.intOrNull,
+                        height = args["height"]?.jsonPrimitive?.intOrNull,
+                        dpi = args["dpi"]?.jsonPrimitive?.intOrNull
                     )
+                    val w = res["width"]?.jsonPrimitive?.intOrNull
+                    val h = res["height"]?.jsonPrimitive?.intOrNull
+                    if (w != null && h != null && w > 0 && h > 0) {
+                        updateCachedDisplaySize(w, h)
+                    }
                     recordAudit(name, "ok", res.toString())
                     textToolResult(res.toString())
                 }
@@ -857,7 +865,9 @@ class McpServerEngine(
             quality = quality.coerceIn(10, 100),
             maxDimension = maxDimension.coerceIn(240, 2560)
         )
-        if (!hasDisplayDimensions && shot.width > 0 && shot.height > 0) {
+        if (shot.displayWidth > 0 && shot.displayHeight > 0) {
+            updateCachedDisplaySize(shot.displayWidth, shot.displayHeight)
+        } else if (!hasDisplayDimensions && shot.width > 0 && shot.height > 0) {
             updateCachedDisplaySize(shot.width, shot.height)
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(shot.jpegBytes)
@@ -1136,9 +1146,12 @@ class McpServerEngine(
 
         addTool(
             "display_set_mode",
-            "Update virtual display rotation, screen_off, or keep_awake power mode.",
+            "Live-update virtual display resolution, dpi, rotation (auto-swaps portrait/landscape in place), screen_off, or keep_awake.",
             buildJsonObject {
-                put("rotation", prop("integer", "Display rotation: 0, 90, 180, or 270"))
+                put("width", prop("integer", "New logical width in pixels (240-3840), resized in place"))
+                put("height", prop("integer", "New logical height in pixels (240-3840), resized in place"))
+                put("dpi", prop("integer", "New density DPI (120-640)"))
+                put("rotation", prop("integer", "Display rotation: 0, 90, 180, or 270 (swaps W/H on orientation change)"))
                 put("screen_off", prop("boolean", "Turn off physical panel while keeping VD alive"))
                 put("keep_awake", prop("boolean", "Keep virtual display awake"))
             }

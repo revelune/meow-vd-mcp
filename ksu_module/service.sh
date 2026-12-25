@@ -20,10 +20,16 @@ if [ "${WHITELIST_DOZE:-1}" = "1" ]; then
 fi
 
 if [ "${AUTO_START_DAEMON:-0}" = "1" ] && [ -f "$DEX_PATH" ]; then
-  APP_PROC="CLASSPATH=$DEX_PATH app_process / com.meowvd.daemon.Main --listen ${LISTEN:-127.0.0.1:18765}"
-  if [ -x "$LAUNCHER_BIN" ]; then
-    nohup "$LAUNCHER_BIN" /system/bin/sh -c "$APP_PROC" >"$LOG_PATH" 2>&1 &
-  else
-    su 2000 -c "nohup sh -c '$APP_PROC' >'$LOG_PATH' 2>&1 &"
+  if ! pgrep -f "[c]om.meowvd.daemon.Main" >/dev/null 2>&1; then
+    APP_PROC="CLASSPATH=$DEX_PATH app_process / com.meowvd.daemon.Main --listen ${LISTEN:-127.0.0.1:18765}"
+    if [ -x "$LAUNCHER_BIN" ]; then
+      nohup "$LAUNCHER_BIN" /system/bin/sh -c "$APP_PROC" >"$LOG_PATH" 2>&1 &
+    else
+      su 2000 -c "nohup sh -c '$APP_PROC' >'$LOG_PATH' 2>&1 &"
+    fi
   fi
+fi
+
+if [ "${AUTO_START_APP:-0}" = "1" ]; then
+  /system/bin/am broadcast -a android.intent.action.BOOT_COMPLETED -n com.meowvd.studio/.service.BootReceiver >/dev/null 2>&1 || true
 fi

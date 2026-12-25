@@ -36,6 +36,7 @@ data class DisplayMetrics(
     val width: Int = 720,
     val height: Int = 1280,
     val dpi: Int = 240,
+    val rotation: Int = 0,
     val fps: Int = 0,
     val latencyMs: Long = 0,
     val backend: String = "stopped"

@@ -109,6 +109,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         privilegeManager.registerShizukuListeners()
         observeStateFlows()
         loadDirectory(_currentDir.value)
+        if (settingsStore.settings.value.autoStartMcp) {
+            toggleMcpServer(true)
+        }
     }
 
     private fun observeStateFlows() {
@@ -223,18 +226,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (res.isSuccess) {
                     val obj = res.getOrThrow()
+                    val dw = obj["width"]?.jsonPrimitive?.intOrNull ?: s.vdWidth
+                    val dh = obj["height"]?.jsonPrimitive?.intOrNull ?: s.vdHeight
+                    val ddpi = obj["dpi"]?.jsonPrimitive?.intOrNull ?: s.vdDpi
+                    val rot = obj["rotation"]?.jsonPrimitive?.intOrNull ?: 0
+                    runCatching { daemonClient.setDisplayMode(keepAwake = s.vdKeepAwake) }
                     _displayMetrics.value = DisplayMetrics(
                         running = true,
                         displayId = obj["android_display_id"]?.jsonPrimitive?.intOrNull ?: 1,
-                        width = obj["width"]?.jsonPrimitive?.intOrNull ?: s.vdWidth,
-                        height = obj["height"]?.jsonPrimitive?.intOrNull ?: s.vdHeight,
-                        dpi = obj["dpi"]?.jsonPrimitive?.intOrNull ?: s.vdDpi,
+                        width = dw,
+                        height = dh,
+                        dpi = ddpi,
+                        rotation = rot,
                         fps = s.vdFps,
                         backend = "vd-daemon"
                     )
-                    MeowBackgroundService.startOrUpdate(appCtx, "虚拟屏运行中 · ${s.vdWidth}×${s.vdHeight}")
+                    MeowBackgroundService.startOrUpdate(appCtx, "虚拟屏运行中 · ${dw}×${dh}")
                     startPreviewLoop()
-                    showToast("虚拟屏已启动")
+                    showToast("虚拟屏已启动 (${dw}×${dh})")
                 } else {
                     showToast("启动失败：请先授权 Shizuku 并确保守护进程可用")
                 }
@@ -271,8 +280,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         val latency = System.currentTimeMillis() - t0
                         _displayMetrics.update {
                             it.copy(
-                                width = if (shot.width > 0) shot.width else it.width,
-                                height = if (shot.height > 0) shot.height else it.height,
+                                width = if (shot.displayWidth > 0) shot.displayWidth else it.width,
+                                height = if (shot.displayHeight > 0) shot.displayHeight else it.height,
+                                rotation = shot.rotation,
                                 latencyMs = latency
                             )
                         }
@@ -290,6 +300,67 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun virtualSwipe(sx: Float, sy: Float, ex: Float, ey: Float, dur: Int) {
         viewModelScope.launch { runCatching { daemonClient.swipe(sx, sy, ex, ey, dur) } }
+    }
+
+    fun updateResolutionLive(width: Int, height: Int, dpi: Int) {
+        settingsStore.updateVirtualDisplay(width = width, height = height, dpi = dpi)
+        if (!_displayMetrics.value.running) {
+            showToast("已保存分辨率预设 ${width}×${height}（启动后生效）")
+            return
+        }
+        viewModelScope.launch {
+            val res = runCatching {
+                daemonClient.setDisplayMode(width = width, height = height, dpi = dpi)
+            }
+            if (res.isSuccess) {
+                val obj = res.getOrThrow()
+                val nw = obj["width"]?.jsonPrimitive?.intOrNull ?: width
+                val nh = obj["height"]?.jsonPrimitive?.intOrNull ?: height
+                val nd = obj["dpi"]?.jsonPrimitive?.intOrNull ?: dpi
+                val rot = obj["rotation"]?.jsonPrimitive?.intOrNull ?: _displayMetrics.value.rotation
+                _displayMetrics.update { it.copy(width = nw, height = nh, dpi = nd, rotation = rot) }
+                MeowBackgroundService.startOrUpdate(appCtx, "虚拟屏运行中 · ${nw}×${nh}")
+                showToast("已实时切换为 ${nw}×${nh} (${nd}dpi)")
+            } else {
+                showToast("实时修改分辨率失败：${res.exceptionOrNull()?.message ?: "守护进程未响应"}")
+            }
+        }
+    }
+
+    fun rotateVirtualDisplay() {
+        val cur = _displayMetrics.value
+        val s = settingsStore.settings.value
+        val baseW = if (cur.running) cur.width else s.vdWidth
+        val baseH = if (cur.running) cur.height else s.vdHeight
+        val nextW = baseH
+        val nextH = baseW
+        val nextRot = if (cur.rotation == 90 || cur.rotation == 270) 0 else 90
+        settingsStore.updateVirtualDisplay(width = nextW, height = nextH)
+        if (!cur.running) {
+            showToast("已切换默认方向为 ${nextW}×${nextH}")
+            return
+        }
+        viewModelScope.launch {
+            val res = runCatching { daemonClient.setDisplayMode(rotation = nextRot) }
+            if (res.isSuccess) {
+                val obj = res.getOrThrow()
+                val nw = obj["width"]?.jsonPrimitive?.intOrNull ?: nextW
+                val nh = obj["height"]?.jsonPrimitive?.intOrNull ?: nextH
+                val rot = obj["rotation"]?.jsonPrimitive?.intOrNull ?: nextRot
+                _displayMetrics.update { it.copy(width = nw, height = nh, rotation = rot) }
+                MeowBackgroundService.startOrUpdate(appCtx, "虚拟屏运行中 · ${nw}×${nh}")
+                showToast(if (nw > nh) "已实时切换横屏 (${nw}×${nh})" else "已实时切换竖屏 (${nw}×${nh})")
+            } else {
+                showToast("横竖屏切换失败：${res.exceptionOrNull()?.message ?: "守护进程未响应"}")
+            }
+        }
+    }
+
+    fun updateKeepAwakeLive(enabled: Boolean) {
+        settingsStore.updateVirtualDisplay(keepAwake = enabled)
+        if (_displayMetrics.value.running) {
+            viewModelScope.launch { runCatching { daemonClient.setDisplayMode(keepAwake = enabled) } }
+        }
     }
 
     fun sendKey(keyName: String) {

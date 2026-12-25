@@ -35,7 +35,9 @@ data class ScreenshotFrame(
     val height: Int,
     val rotation: Int,
     val format: String,
-    val jpegBytes: ByteArray
+    val jpegBytes: ByteArray,
+    val displayWidth: Int = width,
+    val displayHeight: Int = height
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -44,6 +46,8 @@ data class ScreenshotFrame(
             height == other.height &&
             rotation == other.rotation &&
             format == other.format &&
+            displayWidth == other.displayWidth &&
+            displayHeight == other.displayHeight &&
             jpegBytes.contentEquals(other.jpegBytes)
     }
 
@@ -52,6 +56,8 @@ data class ScreenshotFrame(
         h = 31 * h + height
         h = 31 * h + rotation
         h = 31 * h + format.hashCode()
+        h = 31 * h + displayWidth
+        h = 31 * h + displayHeight
         h = 31 * h + jpegBytes.contentHashCode()
         return h
     }
@@ -99,13 +105,19 @@ class VdDaemonClient(
     suspend fun setDisplayMode(
         rotation: Int? = null,
         screenOff: Boolean? = null,
-        keepAwake: Boolean? = null
+        keepAwake: Boolean? = null,
+        width: Int? = null,
+        height: Int? = null,
+        dpi: Int? = null
     ): JsonObject = rpc(
         method = "display.set_mode",
         params = buildJsonObject {
             if (rotation != null) put("rotation", rotation)
             if (screenOff != null) put("screen_off", screenOff)
             if (keepAwake != null) put("keep_awake", keepAwake)
+            if (width != null) put("width", width.coerceIn(240, 3840))
+            if (height != null) put("height", height.coerceIn(240, 3840))
+            if (dpi != null) put("dpi", dpi.coerceIn(120, 640))
         }
     )
 
@@ -141,12 +153,16 @@ class VdDaemonClient(
                     throw VdDaemonException("Expected BIN image frame, got 0x${hex(binFrame.type)}")
                 }
 
+                val imgW = meta["width"]?.jsonPrimitive?.intOrNull ?: 0
+                val imgH = meta["height"]?.jsonPrimitive?.intOrNull ?: 0
                 ScreenshotFrame(
-                    width = meta["width"]?.jsonPrimitive?.intOrNull ?: 0,
-                    height = meta["height"]?.jsonPrimitive?.intOrNull ?: 0,
+                    width = imgW,
+                    height = imgH,
                     rotation = meta["rotation"]?.jsonPrimitive?.intOrNull ?: 0,
                     format = meta["format"]?.jsonPrimitive?.contentOrNull ?: format,
-                    jpegBytes = binFrame.body
+                    jpegBytes = binFrame.body,
+                    displayWidth = meta["display_width"]?.jsonPrimitive?.intOrNull ?: imgW,
+                    displayHeight = meta["display_height"]?.jsonPrimitive?.intOrNull ?: imgH
                 )
             }
         }

@@ -15,6 +15,8 @@ data class AppSettings(
     val mcpPort: Int = DEFAULT_MCP_PORT,
     val mcpBearerToken: String = "",
     val autoRequestShizuku: Boolean = true,
+    val autoStartOnBoot: Boolean = false,
+    val autoStartMcp: Boolean = false,
     val autoStartTunnel: Boolean = false,
     val cfBoundDomain: String = "",
     val cfProtocol: String = PROTOCOL_HTTP2,
@@ -80,12 +82,14 @@ class SettingsStore(context: Context) {
             mcpPort = sanitizePort(prefs.getInt(KEY_MCP_PORT, AppSettings.DEFAULT_MCP_PORT)),
             mcpBearerToken = bearerToken,
             autoRequestShizuku = prefs.getBoolean(KEY_AUTO_REQUEST_SHIZUKU, true),
+            autoStartOnBoot = prefs.getBoolean(KEY_AUTO_START_ON_BOOT, false),
+            autoStartMcp = prefs.getBoolean(KEY_AUTO_START_MCP, false),
             autoStartTunnel = prefs.getBoolean(KEY_AUTO_START_TUNNEL, false),
             cfBoundDomain = prefs.getString(KEY_CF_BOUND_DOMAIN, "").orEmpty(),
             cfProtocol = sanitizeProtocol(prefs.getString(KEY_CF_PROTOCOL, AppSettings.PROTOCOL_HTTP2).orEmpty()),
             cfHasToken = hasToken,
             cfTokenShortId = storedShortId,
-            vdWidth = prefs.getInt(KEY_VD_WIDTH, 720).coerceIn(240, 2160),
+            vdWidth = prefs.getInt(KEY_VD_WIDTH, 720).coerceIn(240, 3840),
             vdHeight = prefs.getInt(KEY_VD_HEIGHT, 1280).coerceIn(240, 3840),
             vdDpi = prefs.getInt(KEY_VD_DPI, 240).coerceIn(120, 640),
             vdFps = prefs.getInt(KEY_VD_FPS, 15).coerceIn(1, 60),
@@ -119,6 +123,16 @@ class SettingsStore(context: Context) {
         _settings.update { it.copy(autoRequestShizuku = enabled) }
     }
 
+    fun updateAutoStartOnBoot(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_START_ON_BOOT, enabled).apply()
+        _settings.update { it.copy(autoStartOnBoot = enabled) }
+    }
+
+    fun updateAutoStartMcp(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_START_MCP, enabled).apply()
+        _settings.update { it.copy(autoStartMcp = enabled) }
+    }
+
     fun updateAutoStartTunnel(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_START_TUNNEL, enabled).apply()
         _settings.update { it.copy(autoStartTunnel = enabled) }
@@ -145,7 +159,7 @@ class SettingsStore(context: Context) {
         keepAwake: Boolean = _settings.value.vdKeepAwake,
         haptics: Boolean = _settings.value.vdHaptics
     ) {
-        val w = width.coerceIn(240, 2160)
+        val w = width.coerceIn(240, 3840)
         val h = height.coerceIn(240, 3840)
         val d = dpi.coerceIn(120, 640)
         val f = fps.coerceIn(1, 60)
@@ -300,6 +314,8 @@ class SettingsStore(context: Context) {
         private const val KEY_MCP_PORT = "mcp_port"
         private const val KEY_MCP_BEARER_TOKEN = "mcp_bearer_token"
         private const val KEY_AUTO_REQUEST_SHIZUKU = "auto_request_shizuku"
+        private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
+        private const val KEY_AUTO_START_MCP = "auto_start_mcp"
         private const val KEY_AUTO_START_TUNNEL = "auto_start_tunnel"
         private const val KEY_CF_BOUND_DOMAIN = "cf_bound_domain"
         private const val KEY_CF_PROTOCOL = "cf_protocol"

@@ -24,6 +24,8 @@ class MeowBackgroundService : Service() {
         private const val CHANNEL_ID = "meow_vd_host_channel"
         private const val NOTIF_ID = 2101
         private const val EXTRA_STATUS = "status_text"
+        private const val ACTION_STOP = "com.meowvd.studio.action.STOP"
+        private const val ACTION_BOOT_AUTOSTART = "com.meowvd.studio.action.BOOT_AUTOSTART"
         private const val WAKELOCK_DURATION_MS = 12 * 60 * 60 * 1000L
 
         fun startOrUpdate(context: Context, statusText: String) {
@@ -38,9 +40,23 @@ class MeowBackgroundService : Service() {
             }
         }
 
+        fun startForAutoBoot(context: Context, statusText: String) {
+            val intent = Intent(context, MeowBackgroundService::class.java)
+                .setAction(ACTION_BOOT_AUTOSTART)
+                .putExtra(EXTRA_STATUS, statusText)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+        }
+
         fun stop(context: Context) {
             runCatching {
-                context.stopService(Intent(context, MeowBackgroundService::class.java))
+                val stopIntent = Intent(context, MeowBackgroundService::class.java).setAction(ACTION_STOP)
+                context.stopService(stopIntent)
             }
         }
     }
@@ -53,12 +69,14 @@ class MeowBackgroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null) {
+        if (intent?.action == ACTION_STOP) {
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
         refreshWakeLock()
-        val status = intent.getStringExtra(EXTRA_STATUS) ?: "虚拟屏与 MCP 服务运行中"
+        val status = intent?.getStringExtra(EXTRA_STATUS) ?: "虚拟屏与 MCP 服务保活中"
         val notif = buildNotification(status)
         val started = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -69,8 +87,9 @@ class MeowBackgroundService : Service() {
         }.isSuccess
         if (!started) {
             stopSelf()
+            return START_NOT_STICKY
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {

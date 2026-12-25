@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
@@ -116,7 +117,7 @@ fun ScreenTab(
 
     val frameAspect = remember(metrics.width, metrics.height) {
         if (metrics.width > 0 && metrics.height > 0) {
-            (metrics.width.toFloat() / metrics.height.toFloat()).coerceIn(0.42f, 0.75f)
+            (metrics.width.toFloat() / metrics.height.toFloat()).coerceIn(0.42f, 2.35f)
         } else {
             9f / 16f
         }
@@ -381,6 +382,7 @@ fun ScreenTab(
                                 PillIconAction(Icons.Rounded.ArrowBackIosNew, "返回") { actions.onSendKey("BACK") }
                                 PillIconAction(Icons.Rounded.Home, "主页") { actions.onSendKey("HOME") }
                                 PillIconAction(Icons.Rounded.ViewCarousel, "多任务") { actions.onSendKey("APP_SWITCH") }
+                                PillIconAction(Icons.Rounded.ScreenRotation, "横竖屏") { actions.onRotateVirtualDisplay() }
                                 PillIconAction(Icons.Rounded.PhotoCamera, "截屏") { actions.onTakeScreenshot() }
                                 PillIconAction(Icons.Rounded.Apps, "启动应用") { showLaunchDialog = true }
                             }

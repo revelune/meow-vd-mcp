@@ -29,6 +29,7 @@ public final class IpcServer {
     private final FrameCapturer capturer;
     private final InputController input;
     private final AppAndUiController apps;
+    private final Object displayLock = new Object();
     private volatile boolean running = true;
     private ServerSocket serverSocket;
 
@@ -83,16 +84,22 @@ public final class IpcServer {
                     JSONObject params = req.has("params") ? req.optJSONObject("params") : req;
                     if (params == null) params = new JSONObject();
                     if ("screenshot".equals(op) || "display.screenshot".equals(op)) {
-                        ensureDisplay();
-                        String fmt = params.optString("format", "jpeg");
-                        int quality = params.optInt("quality", 80);
-                        int maxDim = params.optInt("max_dimension", 1280);
-                        byte[] img = capturer.capture(fmt, quality, maxDim);
-                        JSONObject meta = new JSONObject();
-                        meta.put("width", vd.getWidth());
-                        meta.put("height", vd.getHeight());
-                        meta.put("rotation", vd.getRotation());
-                        meta.put("format", fmt);
+                        byte[] img;
+                        JSONObject meta;
+                        synchronized (displayLock) {
+                            ensureDisplay();
+                            String fmt = params.optString("format", "jpeg");
+                            int quality = params.optInt("quality", 80);
+                            int maxDim = params.optInt("max_dimension", 1280);
+                            img = capturer.capture(fmt, quality, maxDim);
+                            meta = new JSONObject();
+                            meta.put("width", capturer.getLastCapturedWidth());
+                            meta.put("height", capturer.getLastCapturedHeight());
+                            meta.put("display_width", vd.getWidth());
+                            meta.put("display_height", vd.getHeight());
+                            meta.put("rotation", vd.getRotation());
+                            meta.put("format", fmt);
+                        }
                         sendFrame(out, TYPE_JSON, meta.toString().getBytes(StandardCharsets.UTF_8));
                         sendFrame(out, TYPE_BIN, img);
                     } else {
@@ -114,10 +121,13 @@ public final class IpcServer {
         }
     }
 
-    private synchronized void ensureDisplay() {
-        if (vd.getAndroidDisplayId() <= 0) {
-            Surface s = capturer.prepare(vd.getWidth(), vd.getHeight());
-            vd.createOrResize(vd.getWidth(), vd.getHeight(), vd.getDpi(), "auto", s, false);
+    private void ensureDisplay() {
+        synchronized (displayLock) {
+            if (vd.getAndroidDisplayId() <= 0) {
+                Surface s = capturer.prepare(vd.getWidth(), vd.getHeight());
+                vd.createOrResize(vd.getWidth(), vd.getHeight(), vd.getDpi(), "auto", s, false);
+                apps.setActiveDisplayId(vd.getAndroidDisplayId());
+            }
         }
     }
 
@@ -131,8 +141,12 @@ public final class IpcServer {
                 int dpi = req.optInt("dpi", 240);
                 String backend = req.optString("backend", "auto");
                 boolean recreate = req.optBoolean("recreate", false);
-                Surface s = capturer.prepare(w, h);
-                boolean ok = vd.createOrResize(w, h, dpi, backend, s, recreate);
+                boolean ok;
+                synchronized (displayLock) {
+                    Surface s = capturer.prepare(w, h);
+                    ok = vd.createOrResize(w, h, dpi, backend, s, recreate);
+                    apps.setActiveDisplayId(vd.getAndroidDisplayId());
+                }
                 res.put("ok", ok);
                 res.put("android_display_id", vd.getAndroidDisplayId());
                 res.put("backend", vd.getActiveBackend());
@@ -148,8 +162,33 @@ public final class IpcServer {
                 Integer rot = req.has("rotation") ? req.getInt("rotation") : null;
                 Boolean scrOff = req.has("screen_off") ? req.getBoolean("screen_off") : null;
                 Boolean awake = req.has("keep_awake") ? req.getBoolean("keep_awake") : null;
-                vd.setMode(rot, scrOff, awake);
+                Integer reqW = req.has("width") ? req.getInt("width") : null;
+                Integer reqH = req.has("height") ? req.getInt("height") : null;
+                Integer reqDpi = req.has("dpi") ? req.getInt("dpi") : null;
+                boolean resized = false;
+                synchronized (displayLock) {
+                    boolean rotatedResize = vd.setMode(rot, scrOff, awake);
+                    int targetW = (reqW != null && reqW >= 240) ? reqW : vd.getWidth();
+                    int targetH = (reqH != null && reqH >= 240) ? reqH : vd.getHeight();
+                    int targetDpi = (reqDpi != null && reqDpi >= 120) ? reqDpi : vd.getDpi();
+                    boolean dimChanged = (targetW != vd.getWidth() || targetH != vd.getHeight() || targetDpi != vd.getDpi());
+                    if ((rotatedResize || dimChanged) && vd.getAndroidDisplayId() > 0) {
+                        Surface s = capturer.prepare(targetW, targetH);
+                        resized = vd.resizeInPlace(targetW, targetH, targetDpi, s);
+                        if (!resized) {
+                            resized = vd.createOrResize(targetW, targetH, targetDpi, "auto", s, true);
+                        }
+                        apps.setActiveDisplayId(vd.getAndroidDisplayId());
+                    }
+                    if (rot != null) {
+                        vd.tryFreezeDisplayRotation(vd.getRotation());
+                    }
+                }
                 res.put("ok", true);
+                res.put("resized", resized);
+                res.put("width", vd.getWidth());
+                res.put("height", vd.getHeight());
+                res.put("dpi", vd.getDpi());
                 res.put("rotation", vd.getRotation());
                 res.put("screen_off", vd.isScreenOff());
                 res.put("keep_awake", vd.isKeepAwake());
@@ -262,6 +301,7 @@ public final class IpcServer {
                 res.put("tier", vd.getActiveTier());
                 res.put("width", vd.getWidth());
                 res.put("height", vd.getHeight());
+                res.put("dpi", vd.getDpi());
                 res.put("rotation", vd.getRotation());
                 res.put("frames_captured", capturer.getFrameCount());
                 res.put("pinned_packages", new JSONArray(apps.getPinnedPackages()));

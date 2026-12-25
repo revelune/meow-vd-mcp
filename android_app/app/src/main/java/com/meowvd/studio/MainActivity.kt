@@ -59,6 +59,10 @@ class MainActivity : ComponentActivity() {
             }
             override fun onAutoRequestShizukuChange(enabled: Boolean) =
                 vm.settingsStore.updateAutoRequestShizuku(enabled)
+            override fun onAutoStartOnBootChange(enabled: Boolean) =
+                vm.settingsStore.updateAutoStartOnBoot(enabled)
+            override fun onAutoStartMcpChange(enabled: Boolean) =
+                vm.settingsStore.updateAutoStartMcp(enabled)
             override fun onApplyKeepAliveWhitelist() = vm.applyKeepAliveWhitelist()
             override fun onOpenBatterySettings() {
                 vm.privilegeManager.openBatteryOptimizationSettings(this@MainActivity)
@@ -73,13 +77,12 @@ class MainActivity : ComponentActivity() {
             }
             override fun onRotateBearerToken() = vm.rotateBearerToken()
 
-            override fun onUpdateResolution(width: Int, height: Int, dpi: Int) {
-                vm.settingsStore.updateVirtualDisplay(width = width, height = height, dpi = dpi)
-                vm.showToast("已切换分辨率预设 ${width}×${height}")
-            }
+            override fun onUpdateResolution(width: Int, height: Int, dpi: Int) =
+                vm.updateResolutionLive(width, height, dpi)
+            override fun onRotateVirtualDisplay() = vm.rotateVirtualDisplay()
             override fun onUpdateTargetFps(fps: Int) = vm.settingsStore.updateVirtualDisplay(fps = fps)
             override fun onUpdateKeepScreenAwake(enabled: Boolean) =
-                vm.settingsStore.updateVirtualDisplay(keepAwake = enabled)
+                vm.updateKeepAwakeLive(enabled)
             override fun onUpdateTouchHaptics(enabled: Boolean) =
                 vm.settingsStore.updateVirtualDisplay(haptics = enabled)
 

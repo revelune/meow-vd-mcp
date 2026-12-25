@@ -76,9 +76,15 @@ public final class VirtualDisplayController {
     }
 
     public synchronized boolean createOrResize(int w, int h, int d, String backend, Surface surface, boolean recreate) {
-        if (virtualDisplay != null && !recreate && w == width && h == height && d == dpi) {
-            if (surface != null) virtualDisplay.setSurface(surface);
-            return true;
+        if (virtualDisplay != null && !recreate) {
+            if (w == width && h == height && d == dpi) {
+                if (surface != null) virtualDisplay.setSurface(surface);
+                return true;
+            }
+            // Prefer in-place resize so running apps inside the virtual display survive!
+            if (resizeInPlace(w, h, d, surface)) {
+                return true;
+            }
         }
         releaseDisplayOnly();
         this.width = w;
@@ -195,19 +201,61 @@ public final class VirtualDisplayController {
         return false;
     }
 
+    public synchronized boolean resizeInPlace(int w, int h, int d, Surface surface) {
+        if (virtualDisplay == null || w <= 0 || h <= 0 || d <= 0) return false;
+        try {
+            if (surface != null) {
+                virtualDisplay.setSurface(surface);
+            }
+            virtualDisplay.resize(w, h, d);
+            this.width = w;
+            this.height = h;
+            this.dpi = d;
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public synchronized void setSurface(Surface surface) {
         if (virtualDisplay != null) {
             virtualDisplay.setSurface(surface);
         }
     }
 
-    public synchronized void setMode(Integer rot, Boolean scrOff, Boolean awake) {
-        if (rot != null) this.rotation = ((rot % 360) + 360) % 360;
+    public synchronized boolean setMode(Integer rot, Boolean scrOff, Boolean awake) {
+        boolean resized = false;
+        if (rot != null) {
+            int normalizedRot = ((rot % 360) + 360) % 360;
+            boolean oldLandscape = (this.rotation == 90 || this.rotation == 270);
+            boolean newLandscape = (normalizedRot == 90 || normalizedRot == 270);
+            this.rotation = normalizedRot;
+            if (oldLandscape != newLandscape && virtualDisplay != null) {
+                int targetW = this.height;
+                int targetH = this.width;
+                this.width = targetW;
+                this.height = targetH;
+                resized = true;
+            }
+        }
         if (awake != null) this.keepAwake = awake;
         if (scrOff != null) {
             this.screenOff = scrOff;
             HiddenApi.setPhysicalDisplayPowerMode(scrOff);
         }
+        return resized;
+    }
+
+    public synchronized void tryFreezeDisplayRotation(int rotDegrees) {
+        if (androidDisplayId <= 0) return;
+        int surfaceRot = ((rotDegrees % 360) + 360) / 90;
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            Object binder = sm.getMethod("getService", String.class).invoke(null, "window");
+            Class<?> stub = Class.forName("android.view.IWindowManager$Stub");
+            Object iwm = stub.getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder);
+            iwm.getClass().getMethod("freezeDisplayRotation", int.class, int.class).invoke(iwm, androidDisplayId, surfaceRot);
+        } catch (Throwable ignored) {}
     }
 
     public int getAndroidDisplayId() { return androidDisplayId; }

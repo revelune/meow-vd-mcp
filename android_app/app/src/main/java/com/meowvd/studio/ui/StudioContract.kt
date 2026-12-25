@@ -74,6 +74,8 @@ interface StudioActions {
 
     fun onRequestShizuku()
     fun onAutoRequestShizukuChange(enabled: Boolean)
+    fun onAutoStartOnBootChange(enabled: Boolean)
+    fun onAutoStartMcpChange(enabled: Boolean)
     fun onApplyKeepAliveWhitelist()
     fun onOpenBatterySettings()
     fun onOpenHyperOsAutostartSettings()
@@ -82,6 +84,7 @@ interface StudioActions {
     fun onRotateBearerToken()
 
     fun onUpdateResolution(width: Int, height: Int, dpi: Int)
+    fun onRotateVirtualDisplay()
     fun onUpdateTargetFps(fps: Int)
     fun onUpdateKeepScreenAwake(enabled: Boolean)
     fun onUpdateTouchHaptics(enabled: Boolean)

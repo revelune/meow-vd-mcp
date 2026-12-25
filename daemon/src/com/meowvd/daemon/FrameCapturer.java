@@ -16,6 +16,8 @@ public final class FrameCapturer {
     private ImageReader reader;
     private int width;
     private int height;
+    private int lastCapturedWidth;
+    private int lastCapturedHeight;
     private byte[] lastFrameBytes;
     private final AtomicLong frameCount = new AtomicLong(0);
 
@@ -26,6 +28,9 @@ public final class FrameCapturer {
         close();
         this.width = w;
         this.height = h;
+        this.lastFrameBytes = null;
+        this.lastCapturedWidth = w;
+        this.lastCapturedHeight = h;
         this.reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
         return reader.getSurface();
     }
@@ -62,10 +67,10 @@ public final class FrameCapturer {
             }
 
             ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
-            Bitmap.CompressFormat cf = Bitmap.CompressFormat.JPEG;
-            if ("png".equalsIgnoreCase(fmt)) cf = Bitmap.CompressFormat.PNG;
-            else if ("webp".equalsIgnoreCase(fmt)) cf = Bitmap.CompressFormat.WEBP;
+            Bitmap.CompressFormat cf = resolveCompressFormat(fmt);
             outBmp.compress(cf, Math.max(10, Math.min(100, quality)), baos);
+            lastCapturedWidth = outBmp.getWidth();
+            lastCapturedHeight = outBmp.getHeight();
             outBmp.recycle();
 
             byte[] encoded = baos.toByteArray();
@@ -77,16 +82,27 @@ public final class FrameCapturer {
         }
     }
 
+    private Bitmap.CompressFormat resolveCompressFormat(String fmt) {
+        if ("png".equalsIgnoreCase(fmt)) return Bitmap.CompressFormat.PNG;
+        if ("webp".equalsIgnoreCase(fmt)) return Bitmap.CompressFormat.WEBP;
+        return Bitmap.CompressFormat.JPEG;
+    }
+
     private byte[] renderBlankFrame(String fmt, int quality) {
-        Bitmap bmp = Bitmap.createBitmap(Math.max(1, width), Math.max(1, height), Bitmap.Config.ARGB_8888);
+        int bw = Math.max(1, width);
+        int bh = Math.max(1, height);
+        Bitmap bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
         bmp.eraseColor(0xFF0F1420);
         ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
-        Bitmap.CompressFormat cf = "png".equalsIgnoreCase(fmt) ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG;
-        bmp.compress(cf, Math.max(10, Math.min(100, quality)), baos);
+        bmp.compress(resolveCompressFormat(fmt), Math.max(10, Math.min(100, quality)), baos);
+        lastCapturedWidth = bw;
+        lastCapturedHeight = bh;
         bmp.recycle();
         return baos.toByteArray();
     }
 
+    public synchronized int getLastCapturedWidth() { return lastCapturedWidth > 0 ? lastCapturedWidth : width; }
+    public synchronized int getLastCapturedHeight() { return lastCapturedHeight > 0 ? lastCapturedHeight : height; }
     public long getFrameCount() { return frameCount.get(); }
 
     public synchronized void close() {
