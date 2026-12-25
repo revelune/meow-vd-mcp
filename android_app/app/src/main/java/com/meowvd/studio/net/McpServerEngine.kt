@@ -65,6 +65,8 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -102,6 +104,18 @@ class McpServerEngine(
 
     private val _hookEvents = MutableStateFlow<List<HookEvent>>(emptyList())
     val hookEvents: StateFlow<List<HookEvent>> = _hookEvents.asStateFlow()
+
+    private val actionEpoch = AtomicInteger(0)
+    private val lastFrameHash = AtomicReference<String?>(null)
+
+    @Volatile
+    private var lastDisplayWidth: Int = 720
+
+    @Volatile
+    private var lastDisplayHeight: Int = 1280
+
+    @Volatile
+    private var hasDisplayDimensions: Boolean = false
 
     @Synchronized
     fun start(port: Int, host: String = "0.0.0.0") {
@@ -199,7 +213,8 @@ class McpServerEngine(
                         }
 
                         "tools/list" -> {
-                            val result = buildJsonObject { put("tools", toolSchemas()) }
+                            val groupFilter = parseToolGroups(call)
+                            val result = buildJsonObject { put("tools", toolSchemas(groupFilter)) }
                             call.respondText(
                                 jsonRpcResult(id, result).toString(),
                                 ContentType.Application.Json,
@@ -210,7 +225,12 @@ class McpServerEngine(
                         "tools/call" -> {
                             val toolName = params["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
                             val arguments = params["arguments"] as? JsonObject ?: buildJsonObject {}
-                            val toolResp = executeTool(toolName, arguments)
+                            val groupFilter = parseToolGroups(call)
+                            val toolResp = if (groupFilter != null && !isToolAllowed(toolName, groupFilter)) {
+                                errorToolResult("Tool '$toolName' is disabled by tool group filter")
+                            } else {
+                                executeTool(toolName, arguments)
+                            }
                             call.respondText(
                                 jsonRpcResult(id, toolResp).toString(),
                                 ContentType.Application.Json,
@@ -325,6 +345,10 @@ class McpServerEngine(
     private suspend fun handleWsCommand(raw: String) {
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
         when (obj["action"]?.jsonPrimitive?.contentOrNull) {
+            "cancel" -> {
+                actionEpoch.incrementAndGet()
+                recordAudit("display_cancel", "ok", "aborted via websocket")
+            }
             "tap" -> {
                 val x = obj["x"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: return
                 val y = obj["y"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: return
@@ -353,14 +377,19 @@ class McpServerEngine(
         return try {
             when (name) {
                 "display_create_or_get" -> {
+                    val reqW = args["width"]?.jsonPrimitive?.intOrNull ?: 720
+                    val reqH = args["height"]?.jsonPrimitive?.intOrNull ?: 1280
                     val res = daemon.createOrGetDisplay(
-                        width = args["width"]?.jsonPrimitive?.intOrNull ?: 720,
-                        height = args["height"]?.jsonPrimitive?.intOrNull ?: 1280,
-                        dpi = args["dpi"]?.jsonPrimitive?.intOrNull ?: 240,
+                        width = reqW.coerceIn(240, 3840),
+                        height = reqH.coerceIn(240, 3840),
+                        dpi = (args["dpi"]?.jsonPrimitive?.intOrNull ?: 240).coerceIn(120, 640),
                         backend = args["backend"]?.jsonPrimitive?.contentOrNull ?: "auto",
                         recreate = args["recreate"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
-                    recordAudit(name, "ok", "display ready")
+                    val w = res["width"]?.jsonPrimitive?.intOrNull ?: reqW
+                    val h = res["height"]?.jsonPrimitive?.intOrNull ?: reqH
+                    updateCachedDisplaySize(w, h)
+                    recordAudit(name, "ok", "display ready ${w}x${h}")
                     textToolResult(res.toString())
                 }
 
@@ -375,31 +404,23 @@ class McpServerEngine(
                 }
 
                 "display_screenshot" -> {
-                    val shot = daemon.captureScreenshot(
+                    val shot = captureTrackedScreenshot(
                         format = args["format"]?.jsonPrimitive?.contentOrNull ?: "jpeg",
                         quality = args["quality"]?.jsonPrimitive?.intOrNull ?: targetQualityProvider(),
                         maxDimension = args["max_dimension"]?.jsonPrimitive?.intOrNull ?: 1280
                     )
-                    val b64 = Base64.getEncoder().encodeToString(shot.jpegBytes)
-                    recordAudit(name, "ok", "${shot.width}x${shot.height} (${shot.jpegBytes.size}B)")
+                    recordAudit(name, "ok", "${shot.frame.width}x${shot.frame.height} (${shot.frame.jpegBytes.size}B, changed=${shot.changed})")
                     buildJsonObject {
                         put("content", buildJsonArray {
-                            add(buildJsonObject {
-                                put("type", "image")
-                                put("data", b64)
-                                put("mimeType", "image/${shot.format}")
-                            })
-                            add(buildJsonObject {
-                                put("type", "text")
-                                put("text", """{"width":${shot.width},"height":${shot.height},"rotation":${shot.rotation},"bytes":${shot.jpegBytes.size}}""")
-                            })
+                            add(imageBlock(shot.frame))
+                            add(textBlock(screenshotMetaJson(shot).toString()))
                         })
                     }
                 }
 
                 "display_ui_tree" -> {
                     val res = daemon.uiTree(
-                        maxDepth = args["max_depth"]?.jsonPrimitive?.intOrNull ?: 12,
+                        maxDepth = (args["max_depth"]?.jsonPrimitive?.intOrNull ?: 12).coerceIn(1, 32),
                         includeInvisible = args["include_invisible"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                     recordAudit(name, "ok", "ui_tree dumped")
@@ -408,52 +429,134 @@ class McpServerEngine(
 
                 "display_diagnostics" -> {
                     val res = daemon.diagnostics()
+                    val dw = res["width"]?.jsonPrimitive?.intOrNull
+                    val dh = res["height"]?.jsonPrimitive?.intOrNull
+                    if (dw != null && dh != null && dw > 0 && dh > 0) {
+                        updateCachedDisplaySize(dw, dh)
+                    }
                     recordAudit(name, "ok", "diagnostics")
                     textToolResult(res.toString())
                 }
 
+                "display_cancel" -> {
+                    val nextEpoch = actionEpoch.incrementAndGet()
+                    recordAudit(name, "ok", "aborted epoch=$nextEpoch")
+                    textToolResult(
+                        buildJsonObject {
+                            put("ok", true)
+                            put("aborted", true)
+                            put("epoch", nextEpoch)
+                        }.toString()
+                    )
+                }
+
+                "display_batch_actions" -> {
+                    val actions = args["actions"]?.jsonArray
+                        ?: return errorToolResult("Missing actions array")
+                    if (actions.isEmpty()) {
+                        return errorToolResult("actions array must not be empty")
+                    }
+                    if (actions.size > MAX_BATCH_ACTIONS) {
+                        return errorToolResult("actions exceeds max limit of $MAX_BATCH_ACTIONS")
+                    }
+                    val startEpoch = actionEpoch.get()
+                    val stepResults = mutableListOf<JsonObject>()
+                    var aborted = false
+                    var failed = false
+                    for ((idx, el) in actions.withIndex()) {
+                        if (actionEpoch.get() != startEpoch) {
+                            aborted = true
+                            break
+                        }
+                        val step = el as? JsonObject ?: run {
+                            stepResults.add(buildJsonObject {
+                                put("index", idx)
+                                put("ok", false)
+                                put("error", "Step must be a JSON object")
+                            })
+                            failed = true
+                            break
+                        }
+                        val stepType = step["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val stepOutcome = executeBatchStep(stepType, step)
+                        stepResults.add(buildJsonObject {
+                            put("index", idx)
+                            put("type", stepType)
+                            put("ok", stepOutcome.first)
+                            put("detail", stepOutcome.second)
+                        })
+                        if (!stepOutcome.first) {
+                            failed = true
+                            break
+                        }
+                    }
+                    val summary = buildJsonObject {
+                        put("ok", !failed && !aborted)
+                        put("aborted", aborted)
+                        put("completed", stepResults.count { it["ok"]?.jsonPrimitive?.booleanOrNull == true })
+                        put("total", actions.size)
+                        put("steps", buildJsonArray { stepResults.forEach { add(it) } })
+                    }
+                    recordAudit(
+                        name,
+                        when {
+                            aborted -> "aborted"
+                            failed -> "partial"
+                            else -> "ok"
+                        },
+                        "${stepResults.size}/${actions.size} steps"
+                    )
+                    buildActionResponse(summary, args, defaultWaitMs = 150L, isError = failed)
+                }
+
                 "input_tap" -> {
-                    val x = args["x"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+                    val rawX = args["x"]?.jsonPrimitive?.doubleOrNull
                         ?: return errorToolResult("Missing x")
-                    val y = args["y"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+                    val rawY = args["y"]?.jsonPrimitive?.doubleOrNull
                         ?: return errorToolResult("Missing y")
+                    val normalized = args["normalized"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val (x, y) = resolveCoords(rawX, rawY, normalized)
                     val res = daemon.tap(
                         x = x,
                         y = y,
-                        durationMs = args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 50,
-                        count = args["count"]?.jsonPrimitive?.intOrNull ?: 1
+                        durationMs = (args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 50).coerceIn(10, 5000),
+                        count = (args["count"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 5)
                     )
                     recordAudit(name, "ok", "tap(${x.toInt()},${y.toInt()})")
-                    textToolResult(res.toString())
+                    buildActionResponse(res, args)
                 }
 
                 "input_swipe" -> {
-                    val sx = args["start_x"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+                    val rawSx = args["start_x"]?.jsonPrimitive?.doubleOrNull
                         ?: return errorToolResult("Missing start_x")
-                    val sy = args["start_y"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+                    val rawSy = args["start_y"]?.jsonPrimitive?.doubleOrNull
                         ?: return errorToolResult("Missing start_y")
-                    val ex = args["end_x"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+                    val rawEx = args["end_x"]?.jsonPrimitive?.doubleOrNull
                         ?: return errorToolResult("Missing end_x")
-                    val ey = args["end_y"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+                    val rawEy = args["end_y"]?.jsonPrimitive?.doubleOrNull
                         ?: return errorToolResult("Missing end_y")
+                    val normalized = args["normalized"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val (sx, sy) = resolveCoords(rawSx, rawSy, normalized)
+                    val (ex, ey) = resolveCoords(rawEx, rawEy, normalized)
                     val res = daemon.swipe(
                         startX = sx,
                         startY = sy,
                         endX = ex,
                         endY = ey,
-                        durationMs = args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 300,
-                        steps = args["steps"]?.jsonPrimitive?.intOrNull ?: 15
+                        durationMs = (args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 300).coerceIn(50, 5000),
+                        steps = (args["steps"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(2, 100)
                     )
                     recordAudit(name, "ok", "swipe(${sx.toInt()},${sy.toInt()}->${ex.toInt()},${ey.toInt()})")
-                    textToolResult(res.toString())
+                    buildActionResponse(res, args)
                 }
 
                 "input_keys" -> {
                     val keys = args["keys"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
                         ?: return errorToolResult("Missing keys array")
-                    val res = daemon.sendKeys(keys, args["interval_ms"]?.jsonPrimitive?.intOrNull ?: 40)
+                    if (keys.isEmpty()) return errorToolResult("keys array must not be empty")
+                    val res = daemon.sendKeys(keys, (args["interval_ms"]?.jsonPrimitive?.intOrNull ?: 40).coerceIn(0, 1000))
                     recordAudit(name, "ok", "keys=${keys.joinToString(",")}")
-                    textToolResult(res.toString())
+                    buildActionResponse(res, args)
                 }
 
                 "input_text" -> {
@@ -465,14 +568,14 @@ class McpServerEngine(
                         clearFirst = args["clear_first"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                     recordAudit(name, "ok", "text(${text.length} chars)")
-                    textToolResult(res.toString())
+                    buildActionResponse(res, args)
                 }
 
                 "app_list" -> {
                     val res = daemon.listApps(
                         query = args["query"]?.jsonPrimitive?.contentOrNull ?: "",
                         includeSystem = args["include_system"]?.jsonPrimitive?.booleanOrNull ?: false,
-                        limit = args["limit"]?.jsonPrimitive?.intOrNull ?: 100
+                        limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: 100).coerceIn(1, 500)
                     )
                     recordAudit(name, "ok", "app_list")
                     textToolResult(res.toString())
@@ -488,7 +591,7 @@ class McpServerEngine(
                         excludeFromRecents = args["exclude_from_recents"]?.jsonPrimitive?.booleanOrNull ?: true
                     )
                     recordAudit(name, "ok", "launch $pkg")
-                    textToolResult(res.toString())
+                    buildActionResponse(res, args, defaultWaitMs = 450L)
                 }
 
                 "app_pin" -> {
@@ -712,22 +815,243 @@ class McpServerEngine(
         _auditLog.update { current -> (listOf(entry) + current).take(MAX_AUDIT_ENTRIES) }
     }
 
+    private data class TrackedScreenshot(
+        val frame: ScreenshotFrame,
+        val changed: Boolean,
+        val sha256Prefix: String
+    )
+
+    private fun updateCachedDisplaySize(width: Int, height: Int) {
+        if (width > 0 && height > 0) {
+            lastDisplayWidth = width
+            lastDisplayHeight = height
+            hasDisplayDimensions = true
+        }
+    }
+
+    private suspend fun resolveCoords(rawX: Double, rawY: Double, normalized: Boolean): Pair<Float, Float> {
+        if (!normalized) {
+            return rawX.toFloat() to rawY.toFloat()
+        }
+        if (rawX !in 0.0..1.0 || rawY !in 0.0..1.0) {
+            throw IllegalArgumentException("Normalized coordinates must be within 0.0..1.0 (got x=$rawX, y=$rawY)")
+        }
+        if (!hasDisplayDimensions) {
+            runCatching {
+                val diag = daemon.diagnostics()
+                val dw = diag["width"]?.jsonPrimitive?.intOrNull
+                val dh = diag["height"]?.jsonPrimitive?.intOrNull
+                if (dw != null && dh != null) updateCachedDisplaySize(dw, dh)
+            }
+        }
+        return (rawX * lastDisplayWidth).toFloat() to (rawY * lastDisplayHeight).toFloat()
+    }
+
+    private suspend fun captureTrackedScreenshot(
+        format: String = "jpeg",
+        quality: Int = targetQualityProvider(),
+        maxDimension: Int = 1280
+    ): TrackedScreenshot {
+        val shot = daemon.captureScreenshot(
+            format = format,
+            quality = quality.coerceIn(10, 100),
+            maxDimension = maxDimension.coerceIn(240, 2560)
+        )
+        if (!hasDisplayDimensions && shot.width > 0 && shot.height > 0) {
+            updateCachedDisplaySize(shot.width, shot.height)
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(shot.jpegBytes)
+        val hexPrefix = digest.take(8).joinToString("") { "%02x".format(it) }
+        val prev = lastFrameHash.getAndSet(hexPrefix)
+        val changed = prev == null || prev != hexPrefix
+        return TrackedScreenshot(frame = shot, changed = changed, sha256Prefix = hexPrefix)
+    }
+
+    private suspend fun executeBatchStep(stepType: String, step: JsonObject): Pair<Boolean, String> {
+        return try {
+            when (stepType) {
+                "tap" -> {
+                    val rawX = step["x"]?.jsonPrimitive?.doubleOrNull
+                        ?: return false to "Missing x"
+                    val rawY = step["y"]?.jsonPrimitive?.doubleOrNull
+                        ?: return false to "Missing y"
+                    val normalized = step["normalized"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val (x, y) = resolveCoords(rawX, rawY, normalized)
+                    daemon.tap(
+                        x = x,
+                        y = y,
+                        durationMs = (step["duration_ms"]?.jsonPrimitive?.intOrNull ?: 50).coerceIn(10, 5000),
+                        count = (step["count"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 5)
+                    )
+                    true to "tap(${x.toInt()},${y.toInt()})"
+                }
+
+                "swipe" -> {
+                    val rawSx = step["start_x"]?.jsonPrimitive?.doubleOrNull
+                        ?: return false to "Missing start_x"
+                    val rawSy = step["start_y"]?.jsonPrimitive?.doubleOrNull
+                        ?: return false to "Missing start_y"
+                    val rawEx = step["end_x"]?.jsonPrimitive?.doubleOrNull
+                        ?: return false to "Missing end_x"
+                    val rawEy = step["end_y"]?.jsonPrimitive?.doubleOrNull
+                        ?: return false to "Missing end_y"
+                    val normalized = step["normalized"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val (sx, sy) = resolveCoords(rawSx, rawSy, normalized)
+                    val (ex, ey) = resolveCoords(rawEx, rawEy, normalized)
+                    daemon.swipe(
+                        startX = sx,
+                        startY = sy,
+                        endX = ex,
+                        endY = ey,
+                        durationMs = (step["duration_ms"]?.jsonPrimitive?.intOrNull ?: 300).coerceIn(50, 5000),
+                        steps = (step["steps"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(2, 100)
+                    )
+                    true to "swipe(${sx.toInt()},${sy.toInt()}->${ex.toInt()},${ey.toInt()})"
+                }
+
+                "keys" -> {
+                    val keys = step["keys"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                        ?: return false to "Missing keys"
+                    if (keys.isEmpty()) return false to "Empty keys"
+                    daemon.sendKeys(keys, (step["interval_ms"]?.jsonPrimitive?.intOrNull ?: 40).coerceIn(0, 1000))
+                    true to "keys=${keys.joinToString(",")}"
+                }
+
+                "text" -> {
+                    val text = step["text"]?.jsonPrimitive?.contentOrNull
+                        ?: return false to "Missing text"
+                    daemon.typeText(
+                        text = text,
+                        submit = step["submit"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        clearFirst = step["clear_first"]?.jsonPrimitive?.booleanOrNull ?: false
+                    )
+                    true to "text(${text.length} chars)"
+                }
+
+                "wait" -> {
+                    val ms = (step["ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 250L).coerceIn(0L, MAX_WAIT_MS)
+                    delay(ms)
+                    true to "wait(${ms}ms)"
+                }
+
+                "launch_app" -> {
+                    val pkg = step["package_name"]?.jsonPrimitive?.contentOrNull
+                        ?: return false to "Missing package_name"
+                    daemon.launchApp(
+                        packageName = pkg,
+                        activity = step["activity"]?.jsonPrimitive?.contentOrNull,
+                        forceStopFirst = step["force_stop_first"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        excludeFromRecents = step["exclude_from_recents"]?.jsonPrimitive?.booleanOrNull ?: true
+                    )
+                    true to "launch($pkg)"
+                }
+
+                else -> false to "Unsupported batch action type: $stepType"
+            }
+        } catch (t: Throwable) {
+            false to (t.message ?: t.javaClass.simpleName)
+        }
+    }
+
+    private suspend fun buildActionResponse(
+        result: JsonObject,
+        args: JsonObject,
+        defaultWaitMs: Long = 150L,
+        isError: Boolean = false
+    ): JsonObject {
+        val returnScreen = args["return_screen"]?.jsonPrimitive?.booleanOrNull ?: false
+        val returnUiTree = args["return_ui_tree"]?.jsonPrimitive?.booleanOrNull ?: false
+        val waitMs = (args["wait_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+            ?: if (returnScreen || returnUiTree) defaultWaitMs else 0L).coerceIn(0L, MAX_WAIT_MS)
+        if (waitMs > 0L) delay(waitMs)
+
+        if (!returnScreen && !returnUiTree) {
+            return if (isError) errorToolResult(result.toString()) else textToolResult(result.toString())
+        }
+
+        val blocks = mutableListOf<JsonObject>()
+        blocks.add(textBlock(result.toString()))
+
+        if (returnScreen) {
+            runCatching {
+                val shot = captureTrackedScreenshot(
+                    format = args["format"]?.jsonPrimitive?.contentOrNull ?: "jpeg",
+                    quality = args["quality"]?.jsonPrimitive?.intOrNull ?: targetQualityProvider(),
+                    maxDimension = args["max_dimension"]?.jsonPrimitive?.intOrNull ?: 1280
+                )
+                blocks.add(imageBlock(shot.frame))
+                blocks.add(textBlock(screenshotMetaJson(shot).toString()))
+            }.onFailure { err ->
+                blocks.add(textBlock("""{"screen_error":"${err.message ?: err.javaClass.simpleName}"}"""))
+            }
+        }
+
+        if (returnUiTree) {
+            runCatching {
+                val tree = daemon.uiTree(
+                    maxDepth = (args["max_depth"]?.jsonPrimitive?.intOrNull ?: 10).coerceIn(1, 32),
+                    includeInvisible = false
+                )
+                blocks.add(textBlock(buildJsonObject { put("ui_tree", tree) }.toString()))
+            }.onFailure { err ->
+                blocks.add(textBlock("""{"ui_tree_error":"${err.message ?: err.javaClass.simpleName}"}"""))
+            }
+        }
+
+        return buildJsonObject {
+            if (isError) put("isError", true)
+            put("content", buildJsonArray { blocks.forEach { add(it) } })
+        }
+    }
+
+    private fun screenshotMetaJson(shot: TrackedScreenshot): JsonObject = buildJsonObject {
+        put("width", shot.frame.width)
+        put("height", shot.frame.height)
+        put("rotation", shot.frame.rotation)
+        put("bytes", shot.frame.jpegBytes.size)
+        put("changed", shot.changed)
+        put("sha256_prefix", shot.sha256Prefix)
+        put("display_width", lastDisplayWidth)
+        put("display_height", lastDisplayHeight)
+    }
+
+    private fun imageBlock(frame: ScreenshotFrame): JsonObject = buildJsonObject {
+        put("type", "image")
+        put("data", Base64.getEncoder().encodeToString(frame.jpegBytes))
+        put("mimeType", "image/${frame.format}")
+    }
+
+    private fun textBlock(text: String): JsonObject = buildJsonObject {
+        put("type", "text")
+        put("text", text)
+    }
+
+    private fun parseToolGroups(call: ApplicationCall): Set<String>? {
+        val raw = call.request.header("X-Meow-Tool-Groups")
+            ?: call.request.queryParameters["groups"]
+            ?: return null
+        val groups = raw.split(",")
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        return groups.ifEmpty { null }
+    }
+
+    private fun isToolAllowed(name: String, groups: Set<String>): Boolean {
+        val g = TOOL_GROUPS[name] ?: return false
+        return g in groups
+    }
+
     private fun textToolResult(text: String): JsonObject = buildJsonObject {
         put("content", buildJsonArray {
-            add(buildJsonObject {
-                put("type", "text")
-                put("text", text)
-            })
+            add(textBlock(text))
         })
     }
 
     private fun errorToolResult(message: String): JsonObject = buildJsonObject {
         put("isError", true)
         put("content", buildJsonArray {
-            add(buildJsonObject {
-                put("type", "text")
-                put("text", message)
-            })
+            add(textBlock(message))
         })
     }
 
@@ -746,46 +1070,343 @@ class McpServerEngine(
         })
     }
 
-    private fun toolSchemas() = buildJsonArray {
-        fun addTool(name: String, description: String) {
+    private fun toolSchemas(groupFilter: Set<String>? = null) = buildJsonArray {
+        fun prop(type: String, desc: String, extra: (kotlinx.serialization.json.JsonObjectBuilder.() -> Unit)? = null): JsonObject =
+            buildJsonObject {
+                put("type", type)
+                put("description", desc)
+                extra?.invoke(this)
+            }
+
+        fun addClosedLoopProps(target: kotlinx.serialization.json.JsonObjectBuilder) {
+            with(target) {
+                put("wait_ms", prop("integer", "Optional settle delay in ms (0-5000) before capturing screen/UI tree"))
+                put("return_screen", prop("boolean", "If true, capture and return a JPEG screenshot after the action in the same call"))
+                put("return_ui_tree", prop("boolean", "If true, capture and return the UI hierarchy after the action in the same call"))
+                put("quality", prop("integer", "Optional screenshot JPEG quality (10-100) when return_screen is true"))
+                put("max_dimension", prop("integer", "Optional screenshot max side (240-2560) when return_screen is true"))
+            }
+        }
+
+        fun addTool(
+            name: String,
+            description: String,
+            properties: JsonObject,
+            required: List<String> = emptyList(),
+            readOnly: Boolean = false,
+            destructive: Boolean = false,
+            idempotent: Boolean = false,
+            openWorld: Boolean = false
+        ) {
+            if (groupFilter != null && !isToolAllowed(name, groupFilter)) return
             add(buildJsonObject {
                 put("name", name)
                 put("description", description)
                 put("inputSchema", buildJsonObject {
                     put("type", "object")
-                    put("properties", buildJsonObject {})
+                    put("properties", properties)
+                    if (required.isNotEmpty()) {
+                        put("required", buildJsonArray {
+                            required.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                        })
+                    }
+                    put("additionalProperties", false)
+                })
+                put("annotations", buildJsonObject {
+                    put("readOnlyHint", readOnly)
+                    put("destructiveHint", destructive)
+                    put("idempotentHint", idempotent)
+                    put("openWorldHint", openWorld)
                 })
             })
         }
-        addTool("display_create_or_get", "Create or retrieve the hidden Android virtual display")
-        addTool("display_set_mode", "Update virtual display rotation, screen_off, or keep_awake mode")
-        addTool("display_screenshot", "Capture a JPEG screenshot of the virtual display")
-        addTool("display_ui_tree", "Dump the accessibility UI hierarchy of the virtual display")
-        addTool("display_diagnostics", "Return vd-daemon UID, SDK, HyperOS flags, and frame metrics")
-        addTool("input_tap", "Inject a touch tap at (x, y) on the virtual display")
-        addTool("input_swipe", "Inject a swipe gesture from (start_x, start_y) to (end_x, end_y)")
-        addTool("input_keys", "Send Android key events (BACK, HOME, APP_SWITCH, ENTER, etc.)")
-        addTool("input_text", "Input text into the focused field on the virtual display")
-        addTool("app_list", "List installed applications on the Android device")
-        addTool("app_launch", "Launch an application directly onto the virtual display")
-        addTool("app_pin", "Pin or unpin a package to stay attached to the virtual display")
-        addTool("shell_exec", "Execute a shell command on device (requires per-call HITL user approval)")
-        addTool("fs_list", "List files inside the authorized sandbox directory")
-        addTool("fs_read", "Read a UTF-8 text file inside the authorized sandbox directory")
-        addTool("fs_write", "Write a text file inside the sandbox (requires HITL user approval)")
-        addTool("fs_delete", "Delete a file/folder inside the sandbox (requires per-call HITL user approval)")
-        addTool("hook_events_read", "Read recent LSPosed hook events captured from target apps")
-        addTool("hook_events_clear", "Clear the in-memory LSPosed hook event ring buffer")
+
+        addTool(
+            "display_create_or_get",
+            "Create or retrieve the hidden Android virtual display for isolated agent control.",
+            buildJsonObject {
+                put("width", prop("integer", "Virtual display width in pixels (240-3840, default 720)"))
+                put("height", prop("integer", "Virtual display height in pixels (240-3840, default 1280)"))
+                put("dpi", prop("integer", "Virtual display density DPI (120-640, default 240)"))
+                put("backend", prop("string", "Display backend: auto, legacy, or vdm (default auto)"))
+                put("recreate", prop("boolean", "Force recreate the virtual display if it already exists"))
+            },
+            idempotent = true
+        )
+
+        addTool(
+            "display_set_mode",
+            "Update virtual display rotation, screen_off, or keep_awake power mode.",
+            buildJsonObject {
+                put("rotation", prop("integer", "Display rotation: 0, 90, 180, or 270"))
+                put("screen_off", prop("boolean", "Turn off physical panel while keeping VD alive"))
+                put("keep_awake", prop("boolean", "Keep virtual display awake"))
+            }
+        )
+
+        addTool(
+            "display_screenshot",
+            "Capture a screenshot of the virtual display. Returns an image block plus coordinate and frame-change metadata (changed, sha256_prefix).",
+            buildJsonObject {
+                put("format", prop("string", "Image format: jpeg, png, or webp (default jpeg)"))
+                put("quality", prop("integer", "Compression quality 10-100"))
+                put("max_dimension", prop("integer", "Maximum image dimension in pixels (240-2560, default 1280)"))
+            },
+            readOnly = true
+        )
+
+        addTool(
+            "display_ui_tree",
+            "Dump the accessibility UI hierarchy of the virtual display.",
+            buildJsonObject {
+                put("max_depth", prop("integer", "Maximum tree depth (1-32, default 12)"))
+                put("include_invisible", prop("boolean", "Include invisible nodes (default false)"))
+            },
+            readOnly = true
+        )
+
+        addTool(
+            "display_diagnostics",
+            "Return vd-daemon UID, SDK version, dimensions, HyperOS flags, and frame metrics.",
+            buildJsonObject {},
+            readOnly = true
+        )
+
+        addTool(
+            "display_cancel",
+            "Immediately abort any in-flight display_batch_actions sequence (Skydive-style emergency stop).",
+            buildJsonObject {},
+            idempotent = true
+        )
+
+        addTool(
+            "display_batch_actions",
+            "Execute a sequence of 1-20 virtual display actions in a single round trip (tap, swipe, keys, text, wait, launch_app). Stops on first failure or display_cancel.",
+            buildJsonObject {
+                put("actions", prop("array", "Ordered list of action objects. Each requires 'type': tap|swipe|keys|text|wait|launch_app plus its parameters.") {
+                    put("items", buildJsonObject {
+                        put("type", "object")
+                        put("properties", buildJsonObject {
+                            put("type", prop("string", "Action type: tap, swipe, keys, text, wait, or launch_app"))
+                            put("x", prop("number", "Tap X (pixels, or 0.0-1.0 when normalized=true)"))
+                            put("y", prop("number", "Tap Y (pixels, or 0.0-1.0 when normalized=true)"))
+                            put("start_x", prop("number", "Swipe start X"))
+                            put("start_y", prop("number", "Swipe start Y"))
+                            put("end_x", prop("number", "Swipe end X"))
+                            put("end_y", prop("number", "Swipe end Y"))
+                            put("normalized", prop("boolean", "If true, treat coordinates as 0.0-1.0 fractions of display width/height"))
+                            put("duration_ms", prop("integer", "Tap hold or swipe duration in ms"))
+                            put("steps", prop("integer", "Swipe interpolation steps (2-100)"))
+                            put("count", prop("integer", "Tap repeat count (1-5)"))
+                            put("keys", prop("array", "Key names for type=keys (BACK, HOME, APP_SWITCH, ENTER, etc.)"))
+                            put("interval_ms", prop("integer", "Delay between key events in ms"))
+                            put("text", prop("string", "Text for type=text"))
+                            put("submit", prop("boolean", "Press ENTER after typing"))
+                            put("clear_first", prop("boolean", "Clear focused field before typing"))
+                            put("ms", prop("integer", "Sleep duration in ms for type=wait (0-5000)"))
+                            put("package_name", prop("string", "Package name for type=launch_app"))
+                            put("activity", prop("string", "Optional activity name for type=launch_app"))
+                        })
+                        put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("type")) })
+                    })
+                })
+                addClosedLoopProps(this)
+            },
+            required = listOf("actions")
+        )
+
+        addTool(
+            "input_tap",
+            "Inject a touch tap on the virtual display. Supports pixel or normalized (0.0-1.0) coordinates and optional return_screen/return_ui_tree closed loop.",
+            buildJsonObject {
+                put("x", prop("number", "Target X coordinate"))
+                put("y", prop("number", "Target Y coordinate"))
+                put("normalized", prop("boolean", "If true, x/y are 0.0-1.0 fractions of display width/height"))
+                put("duration_ms", prop("integer", "Touch hold duration in ms (10-5000, default 50)"))
+                put("count", prop("integer", "Tap count (1-5, default 1)"))
+                addClosedLoopProps(this)
+            },
+            required = listOf("x", "y")
+        )
+
+        addTool(
+            "input_swipe",
+            "Inject a swipe gesture on the virtual display. Supports pixel or normalized (0.0-1.0) coordinates and optional return_screen/return_ui_tree closed loop.",
+            buildJsonObject {
+                put("start_x", prop("number", "Start X coordinate"))
+                put("start_y", prop("number", "Start Y coordinate"))
+                put("end_x", prop("number", "End X coordinate"))
+                put("end_y", prop("number", "End Y coordinate"))
+                put("normalized", prop("boolean", "If true, coordinates are 0.0-1.0 fractions of display width/height"))
+                put("duration_ms", prop("integer", "Swipe duration in ms (50-5000, default 300)"))
+                put("steps", prop("integer", "Number of interpolation steps (2-100, default 15)"))
+                addClosedLoopProps(this)
+            },
+            required = listOf("start_x", "start_y", "end_x", "end_y")
+        )
+
+        addTool(
+            "input_keys",
+            "Send Android key events (BACK, HOME, APP_SWITCH, ENTER, etc.) to the virtual display.",
+            buildJsonObject {
+                put("keys", prop("array", "Ordered list of Android key names or keycodes"))
+                put("interval_ms", prop("integer", "Delay between keys in ms (0-1000, default 40)"))
+                addClosedLoopProps(this)
+            },
+            required = listOf("keys")
+        )
+
+        addTool(
+            "input_text",
+            "Input text into the focused field on the virtual display.",
+            buildJsonObject {
+                put("text", prop("string", "UTF-8 text to type"))
+                put("submit", prop("boolean", "Press ENTER after typing (default false)"))
+                put("clear_first", prop("boolean", "Clear focused field before typing (default false)"))
+                addClosedLoopProps(this)
+            },
+            required = listOf("text")
+        )
+
+        addTool(
+            "app_list",
+            "List installed applications on the Android device.",
+            buildJsonObject {
+                put("query", prop("string", "Optional filter query matching package or label"))
+                put("include_system", prop("boolean", "Include system apps (default false)"))
+                put("limit", prop("integer", "Max results (1-500, default 100)"))
+            },
+            readOnly = true
+        )
+
+        addTool(
+            "app_launch",
+            "Launch an application directly onto the virtual display.",
+            buildJsonObject {
+                put("package_name", prop("string", "Android package name"))
+                put("activity", prop("string", "Optional activity class name"))
+                put("force_stop_first", prop("boolean", "Force-stop app before launching (default false)"))
+                put("exclude_from_recents", prop("boolean", "Exclude launched task from recents (default true)"))
+                addClosedLoopProps(this)
+            },
+            required = listOf("package_name")
+        )
+
+        addTool(
+            "app_pin",
+            "Pin or unpin a package to stay attached to the virtual display.",
+            buildJsonObject {
+                put("package_name", prop("string", "Android package name"))
+                put("pinned", prop("boolean", "True to pin, false to unpin (default true)"))
+            },
+            required = listOf("package_name"),
+            idempotent = true
+        )
+
+        addTool(
+            "shell_exec",
+            "Execute a shell command on device (requires per-call HITL user approval).",
+            buildJsonObject {
+                put("command", prop("string", "Shell command to execute"))
+            },
+            required = listOf("command"),
+            destructive = true,
+            openWorld = true
+        )
+
+        addTool(
+            "fs_list",
+            "List files inside the authorized sandbox directory.",
+            buildJsonObject {
+                put("path", prop("string", "Relative directory path inside sandbox (default '.')"))
+            },
+            readOnly = true
+        )
+
+        addTool(
+            "fs_read",
+            "Read a UTF-8 text file inside the authorized sandbox directory (max 1 MiB).",
+            buildJsonObject {
+                put("path", prop("string", "File path inside sandbox"))
+            },
+            required = listOf("path"),
+            readOnly = true
+        )
+
+        addTool(
+            "fs_write",
+            "Write a UTF-8 text file inside the sandbox (max 2 MiB, requires HITL user approval).",
+            buildJsonObject {
+                put("path", prop("string", "Target file path inside sandbox"))
+                put("content", prop("string", "UTF-8 file contents"))
+            },
+            required = listOf("path", "content"),
+            destructive = true
+        )
+
+        addTool(
+            "fs_delete",
+            "Delete a file or directory inside the sandbox (requires per-call HITL user approval).",
+            buildJsonObject {
+                put("path", prop("string", "Target path inside sandbox"))
+            },
+            required = listOf("path"),
+            destructive = true
+        )
+
+        addTool(
+            "hook_events_read",
+            "Read recent LSPosed hook events captured from target apps.",
+            buildJsonObject {
+                put("package", prop("string", "Optional package filter"))
+                put("kind", prop("string", "Optional event kind filter"))
+                put("limit", prop("integer", "Maximum events to return (1-500, default 50)"))
+            },
+            readOnly = true
+        )
+
+        addTool(
+            "hook_events_clear",
+            "Clear the in-memory LSPosed hook event ring buffer.",
+            buildJsonObject {},
+            destructive = true,
+            idempotent = true
+        )
     }
 
     companion object {
         const val MCP_PROTOCOL_VERSION = "2025-03-26"
         private const val APPROVAL_TIMEOUT_MS = 120_000L
+        private const val MAX_WAIT_MS = 5_000L
+        private const val MAX_BATCH_ACTIONS = 20
         private const val MAX_FS_READ_BYTES = 1024 * 1024L
         private const val MAX_FS_WRITE_BYTES = 2 * 1024 * 1024
         private const val MAX_WS_FRAME_BYTES = 1 * 1024 * 1024L
         private const val MAX_AUDIT_ENTRIES = 200
         private const val MAX_HOOK_EVENTS = 500
         private val NEVER_SESSION_APPROVE_TOOLS = setOf("shell_exec", "fs_delete")
+        private val TOOL_GROUPS = mapOf(
+            "display_create_or_get" to "display",
+            "display_set_mode" to "display",
+            "display_screenshot" to "display",
+            "display_ui_tree" to "display",
+            "display_diagnostics" to "display",
+            "display_cancel" to "display",
+            "display_batch_actions" to "display",
+            "input_tap" to "input",
+            "input_swipe" to "input",
+            "input_keys" to "input",
+            "input_text" to "input",
+            "app_list" to "app",
+            "app_launch" to "app",
+            "app_pin" to "app",
+            "shell_exec" to "shell",
+            "fs_list" to "fs",
+            "fs_read" to "fs",
+            "fs_write" to "fs",
+            "fs_delete" to "fs",
+            "hook_events_read" to "hook",
+            "hook_events_clear" to "hook"
+        )
     }
 }
