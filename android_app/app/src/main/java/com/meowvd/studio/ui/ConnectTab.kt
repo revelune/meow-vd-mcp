@@ -5,6 +5,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -81,6 +83,9 @@ fun ConnectTab(
         if (token.length <= 12) "••••••••" else "${token.take(6)}••••••••${token.takeLast(6)}"
     }
 
+    val isDark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+    val accent = MiuixTheme.colorScheme.primary
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -94,55 +99,94 @@ fun ConnectTab(
                 .fillMaxSize()
                 .nestedScroll(scrollBehavior.nestedScrollConnection)
                 .padding(top = paddingValues.calculateTopPadding()),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Hero Studio Connectivity Dashboard Card
             item {
-                SmallTitle(text = "MCP 与远程隧道")
                 Card(modifier = Modifier.fillMaxWidth()) {
-                    // LAN MCP Address Row
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "局域网 MCP 地址",
-                                fontSize = 13.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            ServiceStatusTile(
+                                title = "MCP 服务",
+                                active = uiState.mcpRunning,
+                                detail = if (uiState.mcpRunning) ":${uiState.settings.mcpPort} 在线" else "已停止",
+                                isDark = isDark,
+                                modifier = Modifier.weight(1f)
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = lanEndpoint,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                fontFamily = FontFamily.Monospace,
-                                color = MiuixTheme.colorScheme.onSurface
+                            ServiceStatusTile(
+                                title = "公网隧道",
+                                active = uiState.tunnel.running,
+                                detail = when {
+                                    uiState.tunnel.running -> "已连接"
+                                    uiState.settings.cfHasToken -> "已配置 Token"
+                                    else -> "未配置"
+                                },
+                                isDark = isDark,
+                                modifier = Modifier.weight(1f)
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            IconButton(onClick = { actions.onCopyText("MCP 地址", lanEndpoint) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = "复制地址",
-                                    tint = MiuixTheme.colorScheme.onSurface
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MiuixTheme.colorScheme.surface)
+                                .border(
+                                    width = 0.6.dp,
+                                    color = MiuixTheme.colorScheme.outline.copy(alpha = 0.18f),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (uiState.settings.cfBoundDomain.isNotBlank()) "公网 MCP 端点" else "局域网 MCP 端点",
+                                    fontSize = 11.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = publicEndpoint,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = accent
                                 )
                             }
-                            IconButton(onClick = { showQrDialog = true }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.QrCode2,
-                                    contentDescription = "局域网二维码",
-                                    tint = MiuixTheme.colorScheme.onSurface
-                                )
+                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                IconButton(onClick = { actions.onCopyText("MCP 端点", publicEndpoint) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = "复制端点",
+                                        tint = MiuixTheme.colorScheme.onSurface
+                                    )
+                                }
+                                IconButton(onClick = { showQrDialog = true }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.QrCode2,
+                                        contentDescription = "局域网二维码",
+                                        tint = MiuixTheme.colorScheme.onSurface
+                                    )
+                                }
                             }
                         }
                     }
+                }
+            }
 
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-
+            item {
+                SmallTitle(text = "服务控制与鉴权")
+                Card(modifier = Modifier.fillMaxWidth()) {
                     // Masked Bearer Token Row
                     Row(
                         modifier = Modifier
@@ -367,6 +411,60 @@ fun ConnectTab(
 }
 
 @Composable
+private fun ServiceStatusTile(
+    title: String,
+    active: Boolean,
+    detail: String,
+    isDark: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val dotColor = if (active) Color(0xFF34C759) else MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.4f)
+    val bgTint = if (active) {
+        Color(0xFF34C759).copy(alpha = if (isDark) 0.14f else 0.08f)
+    } else {
+        MiuixTheme.colorScheme.surface
+    }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(bgTint)
+            .border(
+                width = 0.6.dp,
+                color = if (active) Color(0xFF34C759).copy(alpha = 0.35f)
+                else MiuixTheme.colorScheme.outline.copy(alpha = 0.18f),
+                shape = RoundedCornerShape(16.dp)
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Text(
+                text = title,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+            )
+        }
+        Text(
+            text = detail,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = FontFamily.Monospace,
+            color = MiuixTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable
 private fun StagePill(
     label: String,
     stage: CheckStage,
@@ -383,11 +481,22 @@ private fun StagePill(
         animationSpec = tween(220),
         label = "stage_pill_color"
     )
+    val bgTint = if (stage == CheckStage.IDLE) {
+        MiuixTheme.colorScheme.surface
+    } else {
+        targetColor.copy(alpha = 0.12f)
+    }
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(MiuixTheme.colorScheme.surface)
-            .padding(horizontal = 9.dp, vertical = 8.dp),
+            .clip(RoundedCornerShape(12.dp))
+            .background(bgTint)
+            .border(
+                width = 0.6.dp,
+                color = if (stage == CheckStage.IDLE) MiuixTheme.colorScheme.outline.copy(alpha = 0.15f)
+                else targetColor.copy(alpha = 0.30f),
+                shape = RoundedCornerShape(12.dp)
+            )
+            .padding(horizontal = 9.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {

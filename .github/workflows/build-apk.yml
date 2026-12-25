@@ -11,6 +11,9 @@ on:
       - ".github/workflows/build-apk.yml"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-android:
     runs-on: ubuntu-latest
@@ -99,3 +102,22 @@ jobs:
         with:
           name: meow-vd-ksu-module
           path: meow-vd-ksu-module.zip
+
+      - name: Generate SHA256SUMS
+        run: sha256sum meow-vd-studio-arm64.apk meow-vd-ksu-module.zip > SHA256SUMS.txt
+
+      - name: Publish direct-download APK to rolling nightly release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: nightly
+          name: "Nightly Build (Direct APK)"
+          prerelease: true
+          make_latest: "false"
+          body: |
+            Automated build from `main` (${{ github.sha }}).
+            Download `meow-vd-studio-arm64.apk` directly below to install on Android without unzipping.
+          files: |
+            meow-vd-studio-arm64.apk
+            meow-vd-ksu-module.zip
+            SHA256SUMS.txt

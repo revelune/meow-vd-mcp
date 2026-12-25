@@ -56,14 +56,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -124,50 +127,101 @@ fun ScreenTab(
     }
 
     val accentColor = MiuixTheme.colorScheme.primary
+    val isDark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+    val latencyColor = when {
+        metrics.latencyMs <= 0 -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+        metrics.latencyMs < 65 -> if (isDark) Color(0xFF34C759) else Color(0xFF1E8E5A)
+        metrics.latencyMs < 150 -> if (isDark) Color(0xFFFBBF24) else Color(0xFFB54708)
+        else -> if (isDark) Color(0xFFF87171) else Color(0xFFB42318)
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MiuixTheme.colorScheme.surface)
+            .background(
+                Brush.verticalGradient(
+                    colors = if (isDark) {
+                        listOf(Color(0xFF0E1016), MiuixTheme.colorScheme.surface)
+                    } else {
+                        listOf(Color(0xFFEEF2F8), MiuixTheme.colorScheme.surface)
+                    }
+                )
+            )
             .statusBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 14.dp),
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Single quiet status capsule with pulsing dot + live latency
+        // Studio telemetry header: status pill + quick 1-tap rotate chip
         Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(MiuixTheme.colorScheme.surfaceContainer)
-                .border(
-                    width = 0.6.dp,
-                    color = MiuixTheme.colorScheme.outline.copy(alpha = 0.25f),
-                    shape = RoundedCornerShape(50)
-                )
-                .padding(horizontal = 14.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(MiuixTheme.colorScheme.surfaceContainer.copy(alpha = if (isDark) 0.92f else 0.96f))
+                    .border(
+                        width = 0.7.dp,
+                        color = if (isRunning) accentColor.copy(alpha = 0.28f)
+                        else MiuixTheme.colorScheme.outline.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(50)
+                    )
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .alpha(if (isRunning) pulseAlpha else 1f)
+                        .clip(CircleShape)
+                        .background(
+                            if (isRunning) Color(0xFF34C759)
+                            else MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.45f)
+                        )
+                )
+                Text(
+                    text = if (isRunning) {
+                        "${metrics.width}×${metrics.height} · ${metrics.fps.coerceAtLeast(uiState.settings.vdFps)}fps"
+                    } else {
+                        "虚拟屏待机"
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = if (isRunning) FontFamily.Monospace else FontFamily.Default,
+                    color = MiuixTheme.colorScheme.onSurface
+                )
+                if (isRunning && metrics.latencyMs > 0) {
+                    Text(
+                        text = "${metrics.latencyMs}ms",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        color = latencyColor
+                    )
+                }
+            }
+
             Box(
                 modifier = Modifier
-                    .size(7.dp)
-                    .alpha(if (isRunning) pulseAlpha else 1f)
+                    .size(34.dp)
                     .clip(CircleShape)
-                    .background(
-                        if (isRunning) Color(0xFF1DB954)
-                        else MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.45f)
+                    .background(MiuixTheme.colorScheme.surfaceContainer.copy(alpha = if (isDark) 0.92f else 0.96f))
+                    .border(
+                        width = 0.7.dp,
+                        color = MiuixTheme.colorScheme.outline.copy(alpha = 0.22f),
+                        shape = CircleShape
                     )
-            )
-            Text(
-                text = if (isRunning) {
-                    val latencyPart = if (metrics.latencyMs > 0) " · ${metrics.latencyMs}ms" else ""
-                    "运行中 · ${metrics.width}×${metrics.height} · ${metrics.fps.coerceAtLeast(uiState.settings.vdFps)}fps$latencyPart"
-                } else {
-                    "虚拟屏未启动"
-                },
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = MiuixTheme.colorScheme.onSurface
-            )
+                    .clickable { actions.onRotateVirtualDisplay() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ScreenRotation,
+                    contentDescription = "切换横竖屏",
+                    tint = if (metrics.width > metrics.height) accentColor else MiuixTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
         }
 
         // Conditional quiet Shizuku banner ONLY when privilege backend is NONE
@@ -229,12 +283,33 @@ fun ScreenTab(
             Box(
                 modifier = Modifier
                     .aspectRatio(frameAspect)
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(MiuixTheme.colorScheme.surfaceContainer)
+                    .clip(RoundedCornerShape(30.dp))
+                    .background(
+                        if (isRunning) {
+                            Color(0xFF0A0C12)
+                        } else {
+                            MiuixTheme.colorScheme.surfaceContainer
+                        }
+                    )
                     .border(
-                        width = 1.dp,
-                        color = MiuixTheme.colorScheme.outline.copy(alpha = 0.30f),
-                        shape = RoundedCornerShape(28.dp)
+                        width = if (isRunning) 1.5.dp else 1.dp,
+                        brush = if (isRunning) {
+                            Brush.linearGradient(
+                                listOf(
+                                    accentColor.copy(alpha = 0.55f),
+                                    MiuixTheme.colorScheme.outline.copy(alpha = 0.22f),
+                                    Color(0xFF34C759).copy(alpha = 0.35f)
+                                )
+                            )
+                        } else {
+                            Brush.linearGradient(
+                                listOf(
+                                    MiuixTheme.colorScheme.outline.copy(alpha = 0.28f),
+                                    MiuixTheme.colorScheme.outline.copy(alpha = 0.14f)
+                                )
+                            )
+                        },
+                        shape = RoundedCornerShape(30.dp)
                     )
                     .pointerInput(isRunning, metrics.width, metrics.height, uiState.settings.vdHaptics) {
                         if (!isRunning) return@pointerInput
@@ -301,18 +376,37 @@ fun ScreenTab(
                 } else {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.padding(24.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Smartphone,
-                            contentDescription = null,
-                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.45f),
-                            modifier = Modifier.size(40.dp)
+                        Box(
+                            modifier = Modifier
+                                .size(68.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(accentColor.copy(alpha = if (isDark) 0.16f else 0.10f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Smartphone,
+                                contentDescription = null,
+                                tint = accentColor.copy(alpha = 0.85f),
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                        Text(
+                            text = if (isRunning) "正在同步虚拟屏画面…" else "Meow VD Studio",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = if (isRunning) "正在同步虚拟屏画面…" else "点击下方按钮启动虚拟屏",
-                            fontSize = 13.sp,
+                            text = if (isRunning) {
+                                "等待首帧渲染完成"
+                            } else {
+                                "点击下方按钮启动隔离后台屏幕\n支持实时横竖屏与无损改分辨率"
+                            },
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )
                     }
@@ -353,23 +447,26 @@ fun ScreenTab(
                     }
                 }
 
-                // Collapsible floating pill nav bar
+                // Dynamic-Island glassmorphic control capsule
                 if (isRunning) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 12.dp)
                             .clip(RoundedCornerShape(50))
-                            .background(Color(0xCC181B22))
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                            .background(Color(0xDC141822))
+                            .border(
+                                width = 0.7.dp,
+                                color = Color.White.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(50)
+                            )
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        PillIconAction(
-                            icon = if (pillExpanded) Icons.Rounded.ChevronLeft else Icons.Rounded.ChevronRight,
-                            description = "展开导航",
-                            onClick = { pillExpanded = !pillExpanded }
-                        )
+                        PillIconAction(Icons.Rounded.ArrowBackIosNew, "返回") { actions.onSendKey("BACK") }
+                        PillIconAction(Icons.Rounded.Home, "主页") { actions.onSendKey("HOME") }
+                        PillIconAction(Icons.Rounded.ScreenRotation, "横竖屏") { actions.onRotateVirtualDisplay() }
                         AnimatedVisibility(
                             visible = pillExpanded,
                             enter = fadeIn() + expandHorizontally(),
@@ -379,14 +476,16 @@ fun ScreenTab(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                PillIconAction(Icons.Rounded.ArrowBackIosNew, "返回") { actions.onSendKey("BACK") }
-                                PillIconAction(Icons.Rounded.Home, "主页") { actions.onSendKey("HOME") }
                                 PillIconAction(Icons.Rounded.ViewCarousel, "多任务") { actions.onSendKey("APP_SWITCH") }
-                                PillIconAction(Icons.Rounded.ScreenRotation, "横竖屏") { actions.onRotateVirtualDisplay() }
                                 PillIconAction(Icons.Rounded.PhotoCamera, "截屏") { actions.onTakeScreenshot() }
                                 PillIconAction(Icons.Rounded.Apps, "启动应用") { showLaunchDialog = true }
                             }
                         }
+                        PillIconAction(
+                            icon = if (pillExpanded) Icons.Rounded.ChevronLeft else Icons.Rounded.ChevronRight,
+                            description = "展开更多",
+                            onClick = { pillExpanded = !pillExpanded }
+                        )
                     }
                 }
             }

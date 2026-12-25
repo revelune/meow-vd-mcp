@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import com.meowvd.studio.MainActivity
+import com.meowvd.studio.MeowApplication
 import com.meowvd.studio.R
 
 /**
@@ -88,6 +89,9 @@ class MeowBackgroundService : Service() {
         if (!started) {
             stopSelf()
             return START_NOT_STICKY
+        }
+        if (intent == null || intent.action == ACTION_BOOT_AUTOSTART) {
+            (application as? MeowApplication)?.ensureHeadlessServicesStarted()
         }
         return START_STICKY
     }

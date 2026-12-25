@@ -19,6 +19,10 @@ public final class FrameCapturer {
     private int lastCapturedWidth;
     private int lastCapturedHeight;
     private byte[] lastFrameBytes;
+    private Bitmap reusableFullBmp;
+    private int reusableFullWidth;
+    private int reusableFullHeight;
+    private final ByteArrayOutputStream reusableBaos = new ByteArrayOutputStream(65536);
     private final AtomicLong frameCount = new AtomicLong(0);
 
     public synchronized Surface prepare(int w, int h) {
@@ -49,12 +53,19 @@ public final class FrameCapturer {
             int rowPadding = rowStride - pixelStride * width;
             int bmpWidth = width + (pixelStride > 0 ? rowPadding / pixelStride : 0);
 
-            Bitmap full = Bitmap.createBitmap(bmpWidth, height, Bitmap.Config.ARGB_8888);
+            Bitmap full = reusableFullBmp;
+            if (full == null || full.isRecycled() || reusableFullWidth != bmpWidth || reusableFullHeight != height) {
+                if (full != null && !full.isRecycled()) full.recycle();
+                full = Bitmap.createBitmap(bmpWidth, height, Bitmap.Config.ARGB_8888);
+                reusableFullBmp = full;
+                reusableFullWidth = bmpWidth;
+                reusableFullHeight = height;
+            }
+            buffer.rewind();
             full.copyPixelsFromBuffer(buffer);
             Bitmap cropped = (bmpWidth != width)
                 ? Bitmap.createBitmap(full, 0, 0, width, height)
                 : full;
-            if (cropped != full) full.recycle();
 
             Bitmap outBmp = cropped;
             int maxSide = Math.max(cropped.getWidth(), cropped.getHeight());
@@ -63,17 +74,17 @@ public final class FrameCapturer {
                 int nw = Math.max(1, Math.round(cropped.getWidth() * scale));
                 int nh = Math.max(1, Math.round(cropped.getHeight() * scale));
                 outBmp = Bitmap.createScaledBitmap(cropped, nw, nh, true);
-                cropped.recycle();
+                if (cropped != full) cropped.recycle();
             }
 
-            ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
+            reusableBaos.reset();
             Bitmap.CompressFormat cf = resolveCompressFormat(fmt);
-            outBmp.compress(cf, Math.max(10, Math.min(100, quality)), baos);
+            outBmp.compress(cf, Math.max(10, Math.min(100, quality)), reusableBaos);
             lastCapturedWidth = outBmp.getWidth();
             lastCapturedHeight = outBmp.getHeight();
-            outBmp.recycle();
+            if (outBmp != full) outBmp.recycle();
 
-            byte[] encoded = baos.toByteArray();
+            byte[] encoded = reusableBaos.toByteArray();
             lastFrameBytes = encoded;
             frameCount.incrementAndGet();
             return encoded;
@@ -106,6 +117,12 @@ public final class FrameCapturer {
     public long getFrameCount() { return frameCount.get(); }
 
     public synchronized void close() {
+        if (reusableFullBmp != null) {
+            if (!reusableFullBmp.isRecycled()) reusableFullBmp.recycle();
+            reusableFullBmp = null;
+            reusableFullWidth = 0;
+            reusableFullHeight = 0;
+        }
         if (reader != null) {
             try { reader.close(); } catch (Throwable ignored) {}
             reader = null;

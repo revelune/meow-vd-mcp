@@ -3,26 +3,17 @@ package com.meowvd.studio
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ComponentName
 import android.content.Context
-import android.content.ServiceConnection
 import android.graphics.BitmapFactory
 import android.os.Environment
-import android.os.IBinder
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.meowvd.studio.core.PrivilegeBackend
-import com.meowvd.studio.core.PrivilegeManager
-import com.meowvd.studio.core.SettingsStore
 import com.meowvd.studio.model.DisplayMetrics
-import com.meowvd.studio.net.McpServerEngine
-import com.meowvd.studio.net.VdDaemonClient
 import com.meowvd.studio.service.MeowBackgroundService
-import com.meowvd.studio.service.MeowShellService
 import com.meowvd.studio.tunnel.CfTokenValidator
-import com.meowvd.studio.tunnel.CloudflaredManager
 import com.meowvd.studio.tunnel.McpClientConfigGenerator
 import com.meowvd.studio.tunnel.TokenValidationResult
 import com.meowvd.studio.ui.ClientPreset
@@ -39,53 +30,22 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
-import rikka.shizuku.Shizuku
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val meowApp = application as MeowApplication
     private val appCtx = application.applicationContext
-    val settingsStore = SettingsStore(appCtx)
-    val daemonClient = VdDaemonClient()
-    val cloudflaredManager = CloudflaredManager(appCtx)
-
-    @Volatile
-    private var shellService: IMeowShellService? = null
-
-    @Volatile
-    private var boundUserServiceArgs: Shizuku.UserServiceArgs? = null
-
-    private val userServiceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            shellService = IMeowShellService.Stub.asInterface(service)
-        }
-
-        override fun onServiceDisconnected(name: ComponentName?) {
-            shellService = null
-        }
-    }
-
-    val privilegeManager = PrivilegeManager(
-        context = appCtx,
-        autoRequestShizukuProvider = { settingsStore.settings.value.autoRequestShizuku },
-        onPrivilegeGranted = { bindShellUserService() }
-    )
-
-    val mcpEngine = McpServerEngine(
-        daemon = daemonClient,
-        sandboxRootProvider = {
-            File(Environment.getExternalStorageDirectory(), "MeowVD").apply { mkdirs() }
-        },
-        bearerTokenProvider = { settingsStore.settings.value.mcpBearerToken },
-        allowProxiedProvider = { cloudflaredManager.state.value.running },
-        targetFpsProvider = { settingsStore.settings.value.vdFps },
-        targetQualityProvider = { settingsStore.settings.value.vdQuality },
-        shellExecutor = { cmd -> execPrivilegedShell(cmd) }
-    )
+    val settingsStore = meowApp.settingsStore
+    val daemonClient = meowApp.daemonClient
+    val cloudflaredManager = meowApp.cloudflaredManager
+    val privilegeManager = meowApp.privilegeManager
+    val mcpEngine = meowApp.mcpEngine
 
     private val _displayMetrics = MutableStateFlow(DisplayMetrics())
     private val _previewFrame = MutableStateFlow<ImageBitmap?>(null)
@@ -109,8 +69,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         privilegeManager.registerShizukuListeners()
         observeStateFlows()
         loadDirectory(_currentDir.value)
-        if (settingsStore.settings.value.autoStartMcp) {
-            toggleMcpServer(true)
+        meowApp.ensureHeadlessServicesStarted()
+        // If vd-daemon is already running (e.g., after Activity recreation or KSU boot), re-sync metrics smoothly
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val diag = daemonClient.diagnostics()
+                val dispId = diag["android_display_id"]?.jsonPrimitive?.intOrNull ?: -1
+                if (dispId > 0) {
+                    val s = settingsStore.settings.value
+                    _displayMetrics.value = DisplayMetrics(
+                        running = true,
+                        displayId = dispId,
+                        width = diag["width"]?.jsonPrimitive?.intOrNull ?: s.vdWidth,
+                        height = diag["height"]?.jsonPrimitive?.intOrNull ?: s.vdHeight,
+                        dpi = diag["dpi"]?.jsonPrimitive?.intOrNull ?: s.vdDpi,
+                        rotation = diag["rotation"]?.jsonPrimitive?.intOrNull ?: 0,
+                        fps = s.vdFps,
+                        backend = diag["backend"]?.jsonPrimitive?.contentOrNull ?: "vd-daemon"
+                    )
+                    startPreviewLoop()
+                }
+            }
         }
     }
 
@@ -185,23 +164,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _lanIp.value = detectLanIpv4()
         }
-        if (privilegeManager.snapshot.value.backend != PrivilegeBackend.NONE && shellService == null) {
-            bindShellUserService()
-        }
-    }
-
-    private fun bindShellUserService() {
-        runCatching {
-            val args = Shizuku.UserServiceArgs(
-                ComponentName(BuildConfig.APPLICATION_ID, MeowShellService::class.java.name)
-            )
-                .daemon(false)
-                .processNameSuffix("meowvd_privileged")
-                .debuggable(BuildConfig.DEBUG)
-                .version(BuildConfig.VERSION_CODE)
-                .tag("meowvd_shell_service")
-            boundUserServiceArgs = args
-            Shizuku.bindUserService(args, userServiceConnection)
+        if (privilegeManager.snapshot.value.backend != PrivilegeBackend.NONE && meowApp.shellService == null) {
+            meowApp.bindShellUserService()
         }
     }
 
@@ -210,7 +174,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (start) {
                 val s = settingsStore.settings.value
                 val dexPath = stageDaemonDex()
-                val svc = shellService
+                val svc = meowApp.shellService
                 if (svc != null) {
                     withContext(Dispatchers.IO) {
                         runCatching { svc.startDaemon(dexPath, "127.0.0.1:18765") }
@@ -253,9 +217,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _previewFrame.value = null
                 _displayMetrics.update { it.copy(running = false, fps = 0, backend = "stopped") }
                 withContext(Dispatchers.IO) {
-                    runCatching { shellService?.stopDaemon() }
+                    runCatching { meowApp.shellService?.stopDaemon() }
                 }
-                if (!mcpEngine.running.value) MeowBackgroundService.stop(appCtx)
+                if (!mcpEngine.running.value && !cloudflaredManager.state.value.running) {
+                    MeowBackgroundService.stop(appCtx)
+                }
                 showToast("虚拟屏已停止")
             }
         }
@@ -405,7 +371,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } else {
                 mcpEngine.stop()
-                if (!_displayMetrics.value.running) MeowBackgroundService.stop(appCtx)
+                if (!_displayMetrics.value.running && !cloudflaredManager.state.value.running) {
+                    MeowBackgroundService.stop(appCtx)
+                }
                 showToast("本地 MCP 服务已停止")
             }
         }
@@ -559,22 +527,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _toastMessage.value = null
     }
 
-    private suspend fun execPrivilegedShell(command: String): Pair<Int, String> = withContext(Dispatchers.IO) {
-        val svc = shellService
-        if (svc != null) {
-            val raw = runCatching { svc.execCommand(command) }.getOrDefault("EXIT=-1\nUserService IPC failed")
-            val firstLine = raw.substringBefore("\n")
-            val exitCode = firstLine.removePrefix("EXIT=").toIntOrNull() ?: -1
-            val body = raw.substringAfter("\n", "")
-            return@withContext exitCode to body
-        }
-        runCatching {
-            val proc = ProcessBuilder("/system/bin/sh", "-c", command).redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().readText()
-            val code = proc.waitFor()
-            code to out
-        }.getOrElse { t -> -1 to (t.message ?: t.javaClass.simpleName) }
-    }
+    private suspend fun execPrivilegedShell(command: String): Pair<Int, String> =
+        meowApp.execPrivilegedShell(command)
 
     private suspend fun stageDaemonDex(): String = withContext(Dispatchers.IO) {
         val target = File(appCtx.filesDir, "vd-daemon.dex")
@@ -604,14 +558,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        // Only stop the UI preview loop; MCP, Cloudflare Tunnel, and vd-daemon live inside MeowApplication
         previewJob?.cancel()
-        mcpEngine.stop()
-        cloudflaredManager.stopSync()
-        daemonClient.close()
-        boundUserServiceArgs?.let { args ->
-            runCatching { Shizuku.unbindUserService(args, userServiceConnection, true) }
-        }
-        boundUserServiceArgs = null
         privilegeManager.unregisterShizukuListeners()
         super.onCleared()
     }

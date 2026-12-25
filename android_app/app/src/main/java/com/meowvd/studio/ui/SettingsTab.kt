@@ -120,8 +120,8 @@ fun SettingsTab(
                     SwitchPreference(
                         checked = uiState.settings.autoStartOnBoot,
                         onCheckedChange = { actions.onAutoStartOnBootChange(it) },
-                        title = "开机自动启动保活服务",
-                        summary = "重启或更新应用后自动拉起后台前台服务（需开启系统自启动）"
+                        title = "开机无头自启 MCP 与保活服务",
+                        summary = "重启后无需点开 App 即可自动拉起 MCP 与隧道（划掉后台不断线）"
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
