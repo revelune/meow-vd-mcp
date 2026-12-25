@@ -55,7 +55,8 @@ class MainActivity : ComponentActivity() {
             override fun onClearCloudflareToken() = vm.clearCloudflareToken()
 
             override fun onRequestShizuku() {
-                vm.privilegeManager.requestShizukuPermissionManually(this@MainActivity)
+                val msg = vm.privilegeManager.requestShizukuPermissionManually(this@MainActivity)
+                vm.showToast(msg)
             }
             override fun onAutoRequestShizukuChange(enabled: Boolean) =
                 vm.settingsStore.updateAutoRequestShizuku(enabled)

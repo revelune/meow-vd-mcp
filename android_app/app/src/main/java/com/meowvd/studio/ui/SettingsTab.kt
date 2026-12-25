@@ -52,13 +52,14 @@ fun SettingsTab(
 
     val priv = uiState.privilege
     val privilegeSummary = when (priv.backend) {
-        PrivilegeBackend.SHIZUKU_ROOT -> "Shizuku 已授权 (Root UID 0)"
-        PrivilegeBackend.SHIZUKU_SHELL -> "Shizuku 已授权 (Shell UID ${priv.shizukuUid})"
+        PrivilegeBackend.SHIZUKU_ROOT -> if (priv.isSui) "Sui 已授权 (Root UID 0)" else "Shizuku 已授权 (Root UID 0)"
+        PrivilegeBackend.SHIZUKU_SHELL -> if (priv.isSui) "Sui 已授权 (UID ${priv.shizukuUid})" else "Shizuku 已授权 (Shell UID ${priv.shizukuUid})"
         PrivilegeBackend.NONE -> when {
+            priv.isSui && priv.shizukuBinderAlive -> "Sui 运行中 · 点击立即授权"
             priv.shizukuBinderAlive -> "Shizuku 运行中 · 点击立即授权"
             priv.shizukuInstalled -> "已安装 Shizuku 但未启动 · 点击打开"
-            priv.suBinaryPresent -> "检测到 Root (su) · 建议搭配 Shizuku/Sui"
-            else -> "未检测到 Shizuku · 点击查看或授权"
+            priv.suBinaryPresent -> "检测到 Root (su) · 请检查 Sui/Shizuku"
+            else -> "未检测到 Shizuku/Sui · 点击查看或授权"
         }
     }
 

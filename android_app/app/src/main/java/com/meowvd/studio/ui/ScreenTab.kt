@@ -253,10 +253,13 @@ fun ScreenTab(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = if (uiState.privilege.shizukuBinderAlive) {
-                            "Shizuku 已就绪，点此授权以启动虚拟屏"
-                        } else {
-                            "需要 Shizuku 授权后方可拉起虚拟屏"
+                        text = when {
+                            uiState.privilege.isSui && uiState.privilege.shizukuBinderAlive ->
+                                "Sui 已就绪，点此授权以启动虚拟屏"
+                            uiState.privilege.shizukuBinderAlive ->
+                                "Shizuku 已就绪，点此授权以启动虚拟屏"
+                            else ->
+                                "需要 Shizuku/Sui 授权后方可拉起虚拟屏"
                         },
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary

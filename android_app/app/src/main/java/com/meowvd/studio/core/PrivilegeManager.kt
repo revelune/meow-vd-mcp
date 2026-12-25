@@ -11,6 +11,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import rikka.shizuku.Shizuku
+import rikka.sui.Sui
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -31,6 +34,7 @@ data class PrivilegeSnapshot(
     val backend: PrivilegeBackend = PrivilegeBackend.NONE,
     val shizukuInstalled: Boolean = false,
     val shizukuBinderAlive: Boolean = false,
+    val isSui: Boolean = false,
     val shizukuUid: Int = -1,
     val shizukuDeniedForever: Boolean = false,
     val notificationsGranted: Boolean = false,
@@ -64,6 +68,7 @@ class PrivilegeManager(
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val askedThisSession = AtomicBoolean(false)
     private val listenersRegistered = AtomicBoolean(false)
 
@@ -128,13 +133,29 @@ class PrivilegeManager(
         return updated
     }
 
-    fun requestShizukuPermissionManually(activity: Activity? = null): Boolean {
+    fun ensureSuiInitialized(): Boolean {
+        if (runCatching { Shizuku.pingBinder() }.getOrDefault(false)) return true
+        return runCatching { Sui.init(appContext.packageName) }.getOrDefault(false)
+    }
+
+    fun requestShizukuPermissionManually(activity: Activity? = null): String {
+        ensureSuiInitialized()
         val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val suiActive = runCatching { Sui.isSui() }.getOrDefault(false)
+        val shizukuInstalled = isPackageInstalled(SHIZUKU_PACKAGE_NAME)
+
         if (!binderAlive) {
-            if (activity != null) openShizukuApp(activity)
-            return false
+            refresh()
+            return if (shizukuInstalled && activity != null && openShizukuApp(activity)) {
+                "正在打开 Shizuku，请启动服务后重试"
+            } else {
+                "未检测到 Shizuku/Sui 服务：请确认 Sui 模块已激活，且未在 Magisk/KSU 中隐藏本应用"
+            }
         }
-        if (runCatching { Shizuku.isPreV11() }.getOrDefault(true)) return false
+        if (runCatching { Shizuku.isPreV11() }.getOrDefault(true)) {
+            refresh()
+            return "当前 Shizuku/Sui 版本过旧（需 v11+）"
+        }
         val alreadyGranted = runCatching {
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
@@ -142,22 +163,46 @@ class PrivilegeManager(
             prefs.edit().putBoolean(KEY_SHIZUKU_DENIED_FOREVER, false).apply()
             refresh()
             onPrivilegeGranted()
-            return true
+            return if (suiActive) "Sui 已授权就绪" else "Shizuku 已授权就绪"
         }
+
         val permanent = runCatching { Shizuku.shouldShowRequestPermissionRationale() }.getOrDefault(false)
-        if (permanent && activity != null) {
-            openShizukuApp(activity)
-            return false
+        if (permanent) {
+            if (!suiActive && shizukuInstalled && activity != null && openShizukuApp(activity)) {
+                return "授权曾被拒绝，请在 Shizuku 应用中手动允许 Meow VD"
+            }
+            // On Sui (or when Shizuku Manager app is absent), still attempt requestPermission
+            // once in case Sui cleared state, and guide user explicitly to Sui's panel.
+            val dispatched = dispatchRequestPermissionOnMain()
+            return if (dispatched && suiActive) {
+                "已向 Sui 发起授权；若无弹窗，请在 Sui 面板（KSU/Magisk 模块 Action）中将本应用设为允许"
+            } else {
+                "授权曾被拒绝：请在 Sui 管理界面中手动允许 Meow VD"
+            }
         }
-        return runCatching {
-            prefs.edit()
-                .putBoolean(KEY_SHIZUKU_DENIED_FOREVER, false)
-                .putLong(KEY_SHIZUKU_LAST_PROMPT_MS, System.currentTimeMillis())
-                .apply()
-            askedThisSession.set(true)
-            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+
+        val dispatched = dispatchRequestPermissionOnMain()
+        return if (dispatched) {
+            if (suiActive) "已向 Sui 发起授权请求" else "已向 Shizuku 发起授权请求"
+        } else {
+            "发起授权失败，请重试或前往 Shizuku/Sui 手动允许"
+        }
+    }
+
+    private fun dispatchRequestPermissionOnMain(): Boolean {
+        prefs.edit()
+            .putBoolean(KEY_SHIZUKU_DENIED_FOREVER, false)
+            .putLong(KEY_SHIZUKU_LAST_PROMPT_MS, System.currentTimeMillis())
+            .apply()
+        askedThisSession.set(true)
+        return if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCatching { Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE) }.isSuccess
+        } else {
+            mainHandler.post {
+                runCatching { Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE) }
+            }
             true
-        }.getOrDefault(false)
+        }
     }
 
     fun maybeRequestNotificationsOnce(activity: Activity) {
@@ -197,7 +242,9 @@ class PrivilegeManager(
         if (!askedThisSession.compareAndSet(false, true)) return
 
         prefs.edit().putLong(KEY_SHIZUKU_LAST_PROMPT_MS, nowMs).apply()
-        runCatching { Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE) }
+        mainHandler.post {
+            runCatching { Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE) }
+        }
     }
 
     suspend fun grantAllKeepAlive(
@@ -307,6 +354,7 @@ class PrivilegeManager(
     private fun readCurrentSnapshot(): PrivilegeSnapshot {
         val shizukuInstalled = isPackageInstalled(SHIZUKU_PACKAGE_NAME)
         val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        val suiActive = runCatching { Sui.isSui() }.getOrDefault(false)
         val isPreV11 = if (binderAlive) runCatching { Shizuku.isPreV11() }.getOrDefault(true) else true
         val shizukuGranted = binderAlive && !isPreV11 && runCatching {
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
@@ -336,6 +384,7 @@ class PrivilegeManager(
             backend = backend,
             shizukuInstalled = shizukuInstalled,
             shizukuBinderAlive = binderAlive,
+            isSui = suiActive,
             shizukuUid = uid,
             shizukuDeniedForever = deniedForever,
             notificationsGranted = isNotificationsGranted(),

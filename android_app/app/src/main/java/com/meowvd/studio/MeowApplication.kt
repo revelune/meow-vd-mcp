@@ -18,6 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import rikka.sui.Sui
 import java.io.File
 
 /**
@@ -59,7 +60,12 @@ class MeowApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // ShizukuProvider automatically initializes Sui in 12.1.0+ before Application.onCreate()
+        // Explicitly initialize Sui as fallback in case provider init raced or Sui restarted
+        runCatching {
+            if (!Shizuku.pingBinder()) {
+                Sui.init(packageName)
+            }
+        }
         settingsStore = SettingsStore(this)
         daemonClient = VdDaemonClient()
         cloudflaredManager = CloudflaredManager(this)

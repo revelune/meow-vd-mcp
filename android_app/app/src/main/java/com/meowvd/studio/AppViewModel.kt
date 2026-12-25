@@ -482,7 +482,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val d = _displayMetrics.value
         val summary = buildString {
             appendLine("Meow VD Studio v${BuildConfig.VERSION_NAME}")
-            appendLine("Privilege: ${p.backend} (uid=${p.shizukuUid}, binder=${p.shizukuBinderAlive})")
+            appendLine("Privilege: ${p.backend} (isSui=${p.isSui}, uid=${p.shizukuUid}, binder=${p.shizukuBinderAlive}, deniedForever=${p.shizukuDeniedForever})")
             appendLine("BatteryIgnored: ${p.batteryIgnored}, Xiaomi: ${p.isXiaomi}, AutoStart: ${p.hyperOsAutoStartAllowed}")
             appendLine("VirtualDisplay: running=${d.running}, ${d.width}x${d.height}@${d.dpi}dpi, latency=${d.latencyMs}ms")
             appendLine("MCP: running=${mcpEngine.running.value}, port=${s.mcpPort}")

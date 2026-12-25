@@ -70,6 +70,20 @@
             </intent-filter>
         </receiver>
 
+        <!-- Shizuku V3 / Sui compatibility metadata & explicit provider declaration -->
+        <meta-data
+            android:name="moe.shizuku.client.V3_SUPPORT"
+            android:value="true" />
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"
+            tools:node="replace" />
+
         <!-- Read-only config ContentProvider for LSPosed HookBridge (works even for offline target apps) -->
         <provider
             android:name=".hook.HookConfigProvider"
