@@ -430,8 +430,9 @@ class McpServerEngine(
                         val id = args["id"]?.jsonPrimitive?.contentOrNull
                         val removed = AnnotationManager.clear(id)
                         val remaining = AnnotationManager.activeAnnotations().size
-                        if (remaining == 0 && overlayContext != null) {
-                            runCatching { AnnotationOverlayService.hide(overlayContext) }
+                        val ctx = overlayContext
+                        if (remaining == 0 && ctx != null) {
+                            runCatching { AnnotationOverlayService.hide(ctx) }
                         }
                         recordAudit(name, "ok", "clear removed=$removed active=$remaining")
                         textToolResult(
@@ -456,9 +457,10 @@ class McpServerEngine(
                             return errorToolResult("No valid annotation item provided (expected type: circle|rect|arrow|text plus x,y)")
                         }
                         AnnotationManager.addBatch(toAdd)
-                        val hasPerm = overlayContext?.let { runCatching { AnnotationOverlayService.canDrawOverlays(it) }.getOrDefault(false) } ?: false
-                        val shown = if (overlayContext != null) {
-                            runCatching { AnnotationOverlayService.show(overlayContext) }.getOrDefault(false)
+                        val ctx = overlayContext
+                        val hasPerm = ctx?.let { runCatching { AnnotationOverlayService.canDrawOverlays(it) }.getOrDefault(false) } ?: false
+                        val shown = if (ctx != null) {
+                            runCatching { AnnotationOverlayService.show(ctx) }.getOrDefault(false)
                         } else {
                             false
                         }
