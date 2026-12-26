@@ -112,13 +112,19 @@ public final class AppAndUiController {
         // Guard against Splash->Main Activity escapes during startup.
         launchingEscortUntil.put(packageName, System.currentTimeMillis() + LAUNCH_ESCORT_WINDOW_MS);
 
+        String resolvedActivity = activity;
+        if (resolvedActivity == null || resolvedActivity.isEmpty()) {
+            resolvedActivity = resolveLauncherActivity(packageName);
+        }
+
         boolean launched = false;
         try {
             PackageManager pm = context.getPackageManager();
             Intent launch = null;
-            if (activity != null && !activity.isEmpty()) {
-                launch = new Intent();
-                launch.setClassName(packageName, activity);
+            if (resolvedActivity != null && !resolvedActivity.isEmpty()) {
+                launch = new Intent(Intent.ACTION_MAIN);
+                launch.addCategory(Intent.CATEGORY_LAUNCHER);
+                launch.setClassName(packageName, resolvedActivity);
             } else if (pm != null) {
                 launch = pm.getLaunchIntentForPackage(packageName);
             }
@@ -136,10 +142,28 @@ public final class AppAndUiController {
         } catch (Throwable ignored) {}
 
         if (!launched) {
-            // Reliable shell fallback: resolve launchable component when activity is omitted.
+            // Reliable shell fallback: always resolve explicit component (-n pkg/cls) for Android 14-17.
+            String comp = null;
+            if (resolvedActivity != null && !resolvedActivity.isEmpty()) {
+                comp = packageName + "/" + resolvedActivity;
+            } else {
+                String resolved = HiddenApi.runShellCmd(
+                    "cmd", "package", "resolve-activity", "--brief",
+                    "-a", Intent.ACTION_MAIN,
+                    "-c", Intent.CATEGORY_LAUNCHER,
+                    packageName
+                );
+                String[] lines = resolved.split("\n");
+                for (int i = lines.length - 1; i >= 0; i--) {
+                    String line = lines[i].trim();
+                    if (line.contains("/") && !line.contains(" ")) {
+                        comp = line;
+                        break;
+                    }
+                }
+            }
             String out;
-            if (activity != null && !activity.isEmpty()) {
-                String comp = packageName + "/" + activity;
+            if (comp != null && !comp.isEmpty()) {
                 out = HiddenApi.runShellCmd(
                     "am", "start", "--display", String.valueOf(displayId),
                     "--windowingMode", "1", "-n", comp
@@ -153,7 +177,7 @@ public final class AppAndUiController {
                     "-p", packageName
                 );
             }
-            launched = !out.contains("Error");
+            launched = !out.contains("Error") && !out.contains("Exception");
         }
 
         if (launched) {
@@ -161,6 +185,21 @@ public final class AppAndUiController {
             schedulePostLaunchEscort(packageName, displayId);
         }
         return launched;
+    }
+
+    private String resolveLauncherActivity(String packageName) {
+        try {
+            PackageManager pm = context.getPackageManager();
+            if (pm == null) return null;
+            Intent intent = new Intent(Intent.ACTION_MAIN);
+            intent.addCategory(Intent.CATEGORY_LAUNCHER);
+            intent.setPackage(packageName);
+            List<ResolveInfo> list = pm.queryIntentActivities(intent, 0);
+            if (list != null && !list.isEmpty() && list.get(0).activityInfo != null) {
+                return list.get(0).activityInfo.name;
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private void schedulePostLaunchEscort(String packageName, int displayId) {

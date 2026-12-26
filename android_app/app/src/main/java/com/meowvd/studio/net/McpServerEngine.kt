@@ -1054,35 +1054,100 @@ class McpServerEngine(
     ): JsonObject {
         val returnScreen = args["return_screen"]?.jsonPrimitive?.booleanOrNull ?: false
         val returnUiTree = args["return_ui_tree"]?.jsonPrimitive?.booleanOrNull ?: false
-        val waitMs = (args["wait_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-            ?: if (returnScreen || returnUiTree) defaultWaitMs else 0L).coerceIn(0L, MAX_WAIT_MS)
-        if (waitMs > 0L) delay(waitMs)
+        val waitUntilChanged = args["wait_until_changed"]?.jsonPrimitive?.booleanOrNull ?: false
+        val timeoutMs = (args["timeout_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: DEFAULT_CHANGE_TIMEOUT_MS)
+            .coerceIn(300L, MAX_WAIT_MS)
+        val explicitWaitMs = args["wait_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.coerceIn(0L, MAX_WAIT_MS)
 
         if (!returnScreen && !returnUiTree) {
+            if (explicitWaitMs != null && explicitWaitMs > 0L) delay(explicitWaitMs)
             return if (isError) errorToolResult(result.toString()) else textToolResult(result.toString())
         }
 
         val blocks = mutableListOf<JsonObject>()
         blocks.add(textBlock(result.toString()))
 
-        if (returnScreen) {
-            runCatching {
-                val shot = captureTrackedScreenshot(
-                    format = args["format"]?.jsonPrimitive?.contentOrNull ?: "jpeg",
-                    quality = args["quality"]?.jsonPrimitive?.intOrNull ?: targetQualityProvider(),
-                    maxDimension = args["max_dimension"]?.jsonPrimitive?.intOrNull ?: 1280,
-                    allowSensitive = args["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
-                )
-                blocks.add(imageBlock(shot.frame))
-                blocks.add(textBlock(screenshotMetaJson(shot).toString()))
-            }.onFailure { err ->
-                val rawErr = err.message ?: err.javaClass.simpleName
-                val errText = if (SensitiveScreenGuard.isSensitiveBlockedMessage(rawErr)) {
-                    SensitiveScreenGuard.formatBlockedGuidance(rawErr)
-                } else {
-                    rawErr
+        val fmt = args["format"]?.jsonPrimitive?.contentOrNull ?: "jpeg"
+        val quality = args["quality"]?.jsonPrimitive?.intOrNull ?: FAST_SCREEN_QUALITY
+        val maxDim = args["max_dimension"]?.jsonPrimitive?.intOrNull ?: FAST_SCREEN_MAX_DIM
+        val allowSens = args["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
+
+        var preCapturedShot: TrackedScreenshot? = null
+        var waitedMs = 0L
+
+        if (returnScreen && waitUntilChanged) {
+            val tStart = System.currentTimeMillis()
+            val prevHash = lastFrameHash.get()
+            if (explicitWaitMs != null && explicitWaitMs > 0L) delay(explicitWaitMs)
+            while (true) {
+                val attempt = runCatching {
+                    captureTrackedScreenshot(
+                        format = fmt,
+                        quality = quality,
+                        maxDimension = maxDim,
+                        allowSensitive = allowSens
+                    )
                 }
-                blocks.add(textBlock(buildJsonObject { put("screen_error", errText) }.toString()))
+                if (attempt.isFailure) {
+                    val err = attempt.exceptionOrNull()!!
+                    val rawErr = err.message ?: err.javaClass.simpleName
+                    val errText = if (SensitiveScreenGuard.isSensitiveBlockedMessage(rawErr)) {
+                        SensitiveScreenGuard.formatBlockedGuidance(rawErr)
+                    } else {
+                        rawErr
+                    }
+                    blocks.add(textBlock(buildJsonObject { put("screen_error", errText) }.toString()))
+                    break
+                }
+                val shot = attempt.getOrThrow()
+                val elapsed = System.currentTimeMillis() - tStart
+                if (prevHash == null || shot.sha256Prefix != prevHash || elapsed >= timeoutMs) {
+                    if (prevHash != null && shot.sha256Prefix != prevHash && elapsed < timeoutMs) {
+                        // Brief settle so transition frames finish rendering
+                        delay(CHANGE_SETTLE_MS)
+                        preCapturedShot = runCatching {
+                            captureTrackedScreenshot(format = fmt, quality = quality, maxDimension = maxDim, allowSensitive = allowSens)
+                        }.getOrDefault(shot)
+                    } else {
+                        preCapturedShot = shot
+                    }
+                    waitedMs = System.currentTimeMillis() - tStart
+                    break
+                }
+                delay(CHANGE_POLL_MS)
+            }
+        } else {
+            val delayMs = explicitWaitMs ?: defaultWaitMs
+            if (delayMs > 0L) delay(delayMs)
+            waitedMs = delayMs
+        }
+
+        if (returnScreen) {
+            val shotResult = if (preCapturedShot != null) {
+                Result.success(preCapturedShot)
+            } else {
+                runCatching {
+                    captureTrackedScreenshot(
+                        format = fmt,
+                        quality = quality,
+                        maxDimension = maxDim,
+                        allowSensitive = allowSens
+                    )
+                }
+            }
+            shotResult.onSuccess { shot ->
+                blocks.add(imageBlock(shot.frame))
+                blocks.add(textBlock(screenshotMetaJson(shot, waitedMs).toString()))
+            }.onFailure { err ->
+                if (!waitUntilChanged) {
+                    val rawErr = err.message ?: err.javaClass.simpleName
+                    val errText = if (SensitiveScreenGuard.isSensitiveBlockedMessage(rawErr)) {
+                        SensitiveScreenGuard.formatBlockedGuidance(rawErr)
+                    } else {
+                        rawErr
+                    }
+                    blocks.add(textBlock(buildJsonObject { put("screen_error", errText) }.toString()))
+                }
             }
         }
 
@@ -1104,7 +1169,7 @@ class McpServerEngine(
         }
     }
 
-    private fun screenshotMetaJson(shot: TrackedScreenshot): JsonObject = buildJsonObject {
+    private fun screenshotMetaJson(shot: TrackedScreenshot, waitedMs: Long? = null): JsonObject = buildJsonObject {
         put("width", shot.frame.width)
         put("height", shot.frame.height)
         put("rotation", shot.frame.rotation)
@@ -1113,6 +1178,7 @@ class McpServerEngine(
         put("sha256_prefix", shot.sha256Prefix)
         put("display_width", lastDisplayWidth)
         put("display_height", lastDisplayHeight)
+        if (waitedMs != null) put("waited_ms", waitedMs)
     }
 
     private fun imageBlock(frame: ScreenshotFrame): JsonObject = buildJsonObject {
@@ -1217,10 +1283,13 @@ class McpServerEngine(
         fun addClosedLoopProps(target: kotlinx.serialization.json.JsonObjectBuilder) {
             with(target) {
                 put("wait_ms", prop("integer", "Optional settle delay in ms (0-5000) before capturing screen/UI tree"))
-                put("return_screen", prop("boolean", "If true, capture and return a JPEG screenshot after the action in the same call"))
+                put("wait_until_changed", prop("boolean", "If true with return_screen, poll every 120ms and return immediately once the frame hash changes (plus 150ms settle)"))
+                put("timeout_ms", prop("integer", "Max wait in ms for wait_until_changed (300-5000, default 2500)"))
+                put("return_screen", prop("boolean", "If true, capture and return a compact screenshot after the action in the same call"))
                 put("return_ui_tree", prop("boolean", "If true, capture and return the UI hierarchy after the action in the same call"))
-                put("quality", prop("integer", "Optional screenshot JPEG quality (10-100) when return_screen is true"))
-                put("max_dimension", prop("integer", "Optional screenshot max side (240-2560) when return_screen is true"))
+                put("format", prop("string", "Optional image format (jpeg, webp, png; default jpeg)"))
+                put("quality", prop("integer", "Optional screenshot quality (10-100, default 60 for fast closed-loop)"))
+                put("max_dimension", prop("integer", "Optional screenshot max side (240-2560, default 720 for fast closed-loop)"))
             }
         }
 
@@ -1547,6 +1616,11 @@ class McpServerEngine(
         const val MCP_PROTOCOL_VERSION = "2025-03-26"
         private const val APPROVAL_TIMEOUT_MS = 120_000L
         private const val MAX_WAIT_MS = 5_000L
+        private const val DEFAULT_CHANGE_TIMEOUT_MS = 2_500L
+        private const val CHANGE_POLL_MS = 120L
+        private const val CHANGE_SETTLE_MS = 150L
+        private const val FAST_SCREEN_QUALITY = 60
+        private const val FAST_SCREEN_MAX_DIM = 720
         private const val MAX_BATCH_ACTIONS = 20
         private const val MAX_FS_READ_BYTES = 1024 * 1024L
         private const val MAX_FS_WRITE_BYTES = 2 * 1024 * 1024

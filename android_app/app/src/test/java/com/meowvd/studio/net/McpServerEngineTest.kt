@@ -240,6 +240,18 @@ class McpServerEngineTest {
             ).jsonObject
             assertTrue(annClearObj["ok"]!!.jsonPrimitive.boolean)
             assertEquals(0, annClearObj["active"]!!.jsonPrimitive.int)
+
+            // 10. Adaptive wait_until_changed returns immediately with waited_ms metadata
+            val fastResp = postMcp(
+                port = mcpPort,
+                token = token,
+                payload = """{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"input_tap","arguments":{"x":0.5,"y":0.5,"normalized":true,"return_screen":true,"wait_until_changed":true,"timeout_ms":350}}}"""
+            )
+            val fastMeta = json.parseToJsonElement(
+                fastResp["result"]!!.jsonObject["content"]!!.jsonArray[2].jsonObject["text"]!!.jsonPrimitive.content
+            ).jsonObject
+            assertTrue(fastMeta.containsKey("waited_ms"))
+            assertTrue(fastMeta["waited_ms"]!!.jsonPrimitive.int >= 0)
         } finally {
             running.set(false)
             engine.stop()
