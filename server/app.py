@@ -30,7 +30,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from server.config import ServerConfig
 from server.display.driver import AndroidDaemonDriver, DisplayDriver, MockDisplayDriver, probe_daemon_reachable
-from server.mcp.protocol import MCPServer, SERVER_INFO
+from server.mcp.protocol import MCPServer, SERVER_INFO, parse_tool_groups
 from server.security.approval_queue import ApprovalQueue
 from server.security.audit import AuditLogger
 from server.security.fs_sandbox import FileSandbox, SandboxSecurityError
@@ -109,16 +109,10 @@ class AppRuntime:
                 dpi=self.config.display_dpi,
             )
         if mode == "android":
-            return AndroidDaemonDriver(
-                endpoint=self.config.daemon_listen,
-                default_backend=self.config.display_backend,
-            )
+            return AndroidDaemonDriver(listen_uri=self.config.daemon_listen)
         # auto: probe daemon; fallback to mock so server is always usable out-of-the-box
         if probe_daemon_reachable(self.config.daemon_listen):
-            return AndroidDaemonDriver(
-                endpoint=self.config.daemon_listen,
-                default_backend=self.config.display_backend,
-            )
+            return AndroidDaemonDriver(listen_uri=self.config.daemon_listen)
         return MockDisplayDriver(
             width=self.config.display_width,
             height=self.config.display_height,
@@ -378,13 +372,21 @@ def create_app(config: ServerConfig | None = None, runtime: AppRuntime | None = 
 
         sid = request.headers.get("mcp-session-id")
         proto_hdr = request.headers.get("mcp-protocol-version")
+        filter_groups = parse_tool_groups(
+            request.headers.get("x-meow-tool-groups") or request.query_params.get("groups")
+        )
 
         # Support batch JSON-RPC arrays
         if isinstance(body, list):
             responses: list[dict[str, Any]] = []
             merged_headers: dict[str, str] = {}
             for item in body:
-                resp_obj, hdrs = await rt.mcp.handle_message(item, session_id=sid, protocol_header=proto_hdr)
+                resp_obj, hdrs = await rt.mcp.handle_message(
+                    item,
+                    session_id=sid,
+                    protocol_header=proto_hdr,
+                    filter_groups=filter_groups,
+                )
                 merged_headers.update(hdrs)
                 if resp_obj is not None:
                     responses.append(resp_obj)
@@ -392,7 +394,12 @@ def create_app(config: ServerConfig | None = None, runtime: AppRuntime | None = 
                 return Response(status_code=202, headers=merged_headers)
             return JSONResponse(responses, headers=merged_headers)
 
-        resp_obj, hdrs = await rt.mcp.handle_message(body, session_id=sid, protocol_header=proto_hdr)
+        resp_obj, hdrs = await rt.mcp.handle_message(
+            body,
+            session_id=sid,
+            protocol_header=proto_hdr,
+            filter_groups=filter_groups,
+        )
         if resp_obj is None:
             return Response(status_code=202, headers=hdrs)
         return JSONResponse(resp_obj, headers=hdrs)

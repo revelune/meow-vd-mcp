@@ -139,6 +139,12 @@ fun SettingsTab(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
+                        title = "悬浮标注权限（display_annotate）",
+                        summary = "允许在屏幕上叠加画圈、框选、箭头与文字提示气泡",
+                        onClick = { actions.onOpenOverlayPermissionSettings() }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
                         title = if (priv.isXiaomi) "HyperOS 自启动与省电策略" else "系统电池优化设置",
                         summary = buildString {
                             append(if (priv.batteryIgnored) "电池无限制：已开启" else "电池无限制：未开启")

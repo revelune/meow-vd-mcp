@@ -17,10 +17,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -31,17 +35,27 @@ import org.json.JSONObject;
  */
 public final class AppAndUiController {
     private static final long LAUNCH_ESCORT_WINDOW_MS = 4_000L;
+    private static final long PASSWORD_SCAN_TIMEOUT_MS = 800L;
+    private static final int MAX_PASSWORD_SCAN_DEPTH = 12;
+    private static final int MAX_PASSWORD_SCAN_NODES = 250;
 
     private final Context context;
     private final Set<String> pinnedPackages = new HashSet<>();
     private final Map<String, Long> launchingEscortUntil = new ConcurrentHashMap<>();
     private final ScheduledExecutorService watchdogExec;
+    private final ExecutorService uiScanExec;
+    private final Object uiAutoLock = new Object();
     private volatile int activeVirtualDisplayId = -1;
 
     public AppAndUiController(Context context) {
         this.context = context;
         this.watchdogExec = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "meow-vd-pin-watchdog");
+            t.setDaemon(true);
+            return t;
+        });
+        this.uiScanExec = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "meow-vd-sensitive-scan");
             t.setDaemon(true);
             return t;
         });
@@ -282,8 +296,238 @@ public final class AppAndUiController {
         }
     }
 
+    /**
+     * Returns the top activity on the given display as {packageName, activityClassName}.
+     * Uses IActivityTaskManager.getAllRootTaskInfos() reflection (zero hidden-API stubs).
+     */
+    public String[] getTopActivityOnDisplay(int displayId) {
+        String[] empty = new String[]{"", ""};
+        if (displayId <= 0) return empty;
+        try {
+            Object atm = getActivityTaskManager();
+            if (atm == null) return empty;
+            List<?> tasks = getAllRootTaskInfos(atm);
+            if (tasks == null) return empty;
+
+            String[] firstVisible = null;
+            String[] firstUnknownVisibility = null;
+            for (Object info : tasks) {
+                if (info == null) continue;
+                int taskDisplayId = readIntField(info, "displayId", -1);
+                if (taskDisplayId != displayId) continue;
+
+                String[] comp = extractTopComponent(info);
+                if (comp[0].isEmpty() && comp[1].isEmpty()) continue;
+
+                Boolean visible = readVisibility(info);
+                if (Boolean.TRUE.equals(visible)) {
+                    if (Boolean.TRUE.equals(readFocused(info))) {
+                        return comp;
+                    }
+                    if (firstVisible == null) {
+                        firstVisible = comp;
+                    }
+                } else if (visible == null && firstUnknownVisibility == null) {
+                    firstUnknownVisibility = comp;
+                }
+            }
+            if (firstVisible != null) return firstVisible;
+            if (firstUnknownVisibility != null) return firstUnknownVisibility;
+        } catch (Throwable ignored) {}
+        return empty;
+    }
+
+    /**
+     * Inspects whether the given virtual display is currently showing a sensitive screen.
+     * Enforces package/activity heuristics immediately; optionally scans visible accessibility
+     * nodes for password inputs with bounded depth, node count, and timeout (fail-open with warning).
+     */
+    public JSONObject inspectSensitiveScreen(int displayId, boolean scanPasswordNodes) {
+        JSONObject out = new JSONObject();
+        String[] top = getTopActivityOnDisplay(displayId);
+        String pkg = top[0];
+        String act = top[1];
+        boolean hasPasswordField = false;
+        String warning = null;
+
+        SensitiveScreenDetector.Result heuristic = SensitiveScreenDetector.check(pkg, act, false);
+        if (!heuristic.sensitive && scanPasswordNodes && displayId > 0) {
+            if (Build.VERSION.SDK_INT < 30) {
+                warning = "UiAutomation multi-display password scan requires API 30+";
+            } else {
+                PasswordScanOutcome scan = scanForPasswordFieldBounded(displayId);
+                hasPasswordField = scan.hasPassword;
+                warning = scan.warning;
+            }
+        }
+
+        SensitiveScreenDetector.Result finalResult = hasPasswordField
+            ? SensitiveScreenDetector.check(pkg, act, true)
+            : heuristic;
+
+        try {
+            out.put("sensitive", finalResult.sensitive);
+            out.put("reason", finalResult.reason);
+            out.put("package_name", pkg);
+            out.put("activity", act);
+            out.put("has_password_field", finalResult.hasPasswordField);
+            if (warning != null && !warning.isEmpty()) {
+                out.put("warning", warning);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private String[] extractTopComponent(Object taskInfo) {
+        try {
+            Object top = readObjectField(taskInfo, "topActivity");
+            if (top == null) {
+                top = readObjectField(taskInfo, "baseActivity");
+            }
+            if (top != null) {
+                Object pkgObj = top.getClass().getMethod("getPackageName").invoke(top);
+                Object clsObj = top.getClass().getMethod("getClassName").invoke(top);
+                String pkg = pkgObj instanceof String ? (String) pkgObj : "";
+                String cls = clsObj instanceof String ? (String) clsObj : "";
+                return new String[]{pkg, cls};
+            }
+        } catch (Throwable ignored) {}
+        return new String[]{"", ""};
+    }
+
+    private Boolean readVisibility(Object taskInfo) {
+        Boolean v = readOptionalBooleanField(taskInfo, "isVisible");
+        if (v != null) return v;
+        v = readOptionalBooleanField(taskInfo, "visible");
+        if (v != null) return v;
+        try {
+            Object res = taskInfo.getClass().getMethod("isVisible").invoke(taskInfo);
+            if (res instanceof Boolean) return (Boolean) res;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private Boolean readFocused(Object taskInfo) {
+        Boolean f = readOptionalBooleanField(taskInfo, "isFocused");
+        if (f != null) return f;
+        try {
+            Object res = taskInfo.getClass().getMethod("isFocused").invoke(taskInfo);
+            if (res instanceof Boolean) return (Boolean) res;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private Boolean readOptionalBooleanField(Object obj, String fieldName) {
+        try {
+            Field f = obj.getClass().getField(fieldName);
+            return f.getBoolean(obj);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static final class PasswordScanOutcome {
+        final boolean hasPassword;
+        final String warning;
+
+        PasswordScanOutcome(boolean hasPassword, String warning) {
+            this.hasPassword = hasPassword;
+            this.warning = warning;
+        }
+    }
+
+    private PasswordScanOutcome scanForPasswordFieldBounded(int displayId) {
+        Callable<PasswordScanOutcome> task = () -> scanForPasswordFieldWithUiAutomation(displayId);
+        Future<PasswordScanOutcome> future = null;
+        try {
+            future = uiScanExec.submit(task);
+            return future.get(PASSWORD_SCAN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException te) {
+            if (future != null) future.cancel(true);
+            return new PasswordScanOutcome(false, "UiAutomation password scan timed out after " + PASSWORD_SCAN_TIMEOUT_MS + "ms");
+        } catch (Throwable t) {
+            return new PasswordScanOutcome(false, "UiAutomation unavailable: " + t.getMessage());
+        }
+    }
+
+    private PasswordScanOutcome scanForPasswordFieldWithUiAutomation(int displayId) {
+        synchronized (uiAutoLock) {
+            Object uiAuto = null;
+            Class<?> uiAutoCls = null;
+            try {
+                Class<?> connCls = Class.forName("android.app.UiAutomationConnection");
+                Object conn = connCls.getDeclaredConstructor().newInstance();
+                uiAutoCls = Class.forName("android.app.UiAutomation");
+                uiAuto = uiAutoCls
+                    .getDeclaredConstructor(android.os.Looper.class, Class.forName("android.app.IUiAutomationConnection"))
+                    .newInstance(android.os.Looper.getMainLooper(), conn);
+                uiAutoCls.getMethod("connect", int.class).invoke(uiAuto, 1);
+
+                @SuppressWarnings("unchecked")
+                SparseArray<List<AccessibilityWindowInfo>> all =
+                    (SparseArray<List<AccessibilityWindowInfo>>) uiAutoCls.getMethod("getWindowsOnAllDisplays").invoke(uiAuto);
+                List<AccessibilityWindowInfo> wins = all != null ? all.get(displayId) : null;
+                if (wins != null) {
+                    int[] visited = new int[]{0};
+                    for (AccessibilityWindowInfo w : wins) {
+                        if (w == null) continue;
+                        AccessibilityNodeInfo root = w.getRoot();
+                        if (root != null) {
+                            try {
+                                if (containsVisiblePasswordNode(root, 0, visited)) {
+                                    return new PasswordScanOutcome(true, null);
+                                }
+                            } finally {
+                                root.recycle();
+                            }
+                        }
+                        if (visited[0] >= MAX_PASSWORD_SCAN_NODES) break;
+                    }
+                }
+                return new PasswordScanOutcome(false, null);
+            } catch (Throwable t) {
+                return new PasswordScanOutcome(false, "UiAutomation unavailable: " + t.getMessage());
+            } finally {
+                if (uiAuto != null && uiAutoCls != null) {
+                    try { uiAutoCls.getMethod("disconnect").invoke(uiAuto); } catch (Throwable ignored) {}
+                }
+            }
+        }
+    }
+
+    private boolean containsVisiblePasswordNode(AccessibilityNodeInfo node, int depth, int[] visited) {
+        if (node == null || visited[0] >= MAX_PASSWORD_SCAN_NODES || Thread.currentThread().isInterrupted()) {
+            return false;
+        }
+        visited[0]++;
+        try {
+            boolean visible = node.isVisibleToUser();
+            if (visible && node.isPassword()) {
+                return true;
+            }
+            if (!visible || depth >= MAX_PASSWORD_SCAN_DEPTH) {
+                return false;
+            }
+            int count = node.getChildCount();
+            for (int i = 0; i < count && visited[0] < MAX_PASSWORD_SCAN_NODES; i++) {
+                AccessibilityNodeInfo child = node.getChild(i);
+                if (child != null) {
+                    try {
+                        if (containsVisiblePasswordNode(child, depth + 1, visited)) {
+                            return true;
+                        }
+                    } finally {
+                        child.recycle();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     public void close() {
         watchdogExec.shutdownNow();
+        uiScanExec.shutdownNow();
     }
 
     public void setPinned(String packageName, boolean pinned) {
@@ -306,34 +550,36 @@ public final class AppAndUiController {
             JSONArray windowsArr = new JSONArray();
             // Reflection lookup of UiAutomationConnection + UiAutomation for multi-display API 30+
             if (Build.VERSION.SDK_INT >= 30) {
-                try {
-                    Class<?> connCls = Class.forName("android.app.UiAutomationConnection");
-                    Object conn = connCls.getDeclaredConstructor().newInstance();
-                    Class<?> uiAutoCls = Class.forName("android.app.UiAutomation");
-                    Object uiAuto = uiAutoCls
-                        .getDeclaredConstructor(android.os.Looper.class, Class.forName("android.app.IUiAutomationConnection"))
-                        .newInstance(android.os.Looper.getMainLooper(), conn);
-                    // connect(FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 1)
-                    uiAutoCls.getMethod("connect", int.class).invoke(uiAuto, 1);
+                synchronized (uiAutoLock) {
                     try {
-                        @SuppressWarnings("unchecked")
-                        SparseArray<List<AccessibilityWindowInfo>> all =
-                            (SparseArray<List<AccessibilityWindowInfo>>) uiAutoCls.getMethod("getWindowsOnAllDisplays").invoke(uiAuto);
-                        List<AccessibilityWindowInfo> wins = all != null ? all.get(displayId) : null;
-                        if (wins != null) {
-                            for (AccessibilityWindowInfo w : wins) {
-                                AccessibilityNodeInfo node = w.getRoot();
-                                if (node != null) {
-                                    windowsArr.put(serializeNode(node, 0, maxDepth, includeInvisible));
-                                    node.recycle();
+                        Class<?> connCls = Class.forName("android.app.UiAutomationConnection");
+                        Object conn = connCls.getDeclaredConstructor().newInstance();
+                        Class<?> uiAutoCls = Class.forName("android.app.UiAutomation");
+                        Object uiAuto = uiAutoCls
+                            .getDeclaredConstructor(android.os.Looper.class, Class.forName("android.app.IUiAutomationConnection"))
+                            .newInstance(android.os.Looper.getMainLooper(), conn);
+                        // connect(FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 1)
+                        uiAutoCls.getMethod("connect", int.class).invoke(uiAuto, 1);
+                        try {
+                            @SuppressWarnings("unchecked")
+                            SparseArray<List<AccessibilityWindowInfo>> all =
+                                (SparseArray<List<AccessibilityWindowInfo>>) uiAutoCls.getMethod("getWindowsOnAllDisplays").invoke(uiAuto);
+                            List<AccessibilityWindowInfo> wins = all != null ? all.get(displayId) : null;
+                            if (wins != null) {
+                                for (AccessibilityWindowInfo w : wins) {
+                                    AccessibilityNodeInfo node = w.getRoot();
+                                    if (node != null) {
+                                        windowsArr.put(serializeNode(node, 0, maxDepth, includeInvisible));
+                                        node.recycle();
+                                    }
                                 }
                             }
+                        } finally {
+                            try { uiAutoCls.getMethod("disconnect").invoke(uiAuto); } catch (Throwable ignored) {}
                         }
-                    } finally {
-                        try { uiAutoCls.getMethod("disconnect").invoke(uiAuto); } catch (Throwable ignored) {}
+                    } catch (Throwable t) {
+                        root.put("warning", "UiAutomation unavailable: " + t.getMessage());
                     }
-                } catch (Throwable t) {
-                    root.put("warning", "UiAutomation unavailable: " + t.getMessage());
                 }
             }
             root.put("windows", windowsArr);

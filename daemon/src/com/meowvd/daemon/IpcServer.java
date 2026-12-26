@@ -30,6 +30,7 @@ public final class IpcServer {
     private final InputController input;
     private final AppAndUiController apps;
     private final Object displayLock = new Object();
+    private volatile boolean protectSensitive = true;
     private volatile boolean running = true;
     private ServerSocket serverSocket;
 
@@ -84,10 +85,11 @@ public final class IpcServer {
                     JSONObject params = req.has("params") ? req.optJSONObject("params") : req;
                     if (params == null) params = new JSONObject();
                     if ("screenshot".equals(op) || "display.screenshot".equals(op)) {
+                        ensureDisplay();
+                        enforceNotSensitive(params, true);
                         byte[] img;
                         JSONObject meta;
                         synchronized (displayLock) {
-                            ensureDisplay();
                             String fmt = params.optString("format", "jpeg");
                             int quality = params.optInt("quality", 80);
                             int maxDim = params.optInt("max_dimension", 1280);
@@ -109,6 +111,18 @@ public final class IpcServer {
                         env.put("result", resp);
                         sendFrame(out, TYPE_JSON, env.toString().getBytes(StandardCharsets.UTF_8));
                     }
+                } catch (SecurityException se) {
+                    JSONObject err = new JSONObject();
+                    try {
+                        String msg = se.getMessage();
+                        if (msg != null && msg.startsWith("SENSITIVE_SCREEN_BLOCKED")) {
+                            err.put("error", msg);
+                            err.put("code", "SENSITIVE_SCREEN_BLOCKED");
+                        } else {
+                            err.put("error", se.getClass().getSimpleName() + ": " + msg);
+                        }
+                    } catch (Throwable ignored) {}
+                    sendFrame(out, TYPE_ERR, err.toString().getBytes(StandardCharsets.UTF_8));
                 } catch (Throwable t) {
                     JSONObject err = new JSONObject();
                     try { err.put("error", t.getClass().getSimpleName() + ": " + t.getMessage()); } catch (Throwable ignored) {}
@@ -128,6 +142,21 @@ public final class IpcServer {
                 vd.createOrResize(vd.getWidth(), vd.getHeight(), vd.getDpi(), "auto", s, false);
                 apps.setActiveDisplayId(vd.getAndroidDisplayId());
             }
+        }
+    }
+
+    private void enforceNotSensitive(JSONObject params, boolean scanPasswordNodes) {
+        if (!protectSensitive) return;
+        if (params != null && Boolean.TRUE.equals(params.opt("allow_sensitive"))) return;
+        int displayId = vd.getAndroidDisplayId();
+        if (displayId <= 0) return;
+        JSONObject status = apps.inspectSensitiveScreen(displayId, scanPasswordNodes);
+        if (status.optBoolean("sensitive", false)) {
+            String reason = status.optString("reason", "sensitive_screen");
+            if (reason.isEmpty()) reason = "sensitive_screen";
+            String pkg = status.optString("package_name", "");
+            if (pkg.isEmpty()) pkg = "unknown";
+            throw new SecurityException("SENSITIVE_SCREEN_BLOCKED: " + reason + " (pkg=" + pkg + ")");
         }
     }
 
@@ -165,6 +194,9 @@ public final class IpcServer {
                 Integer reqW = req.has("width") ? req.getInt("width") : null;
                 Integer reqH = req.has("height") ? req.getInt("height") : null;
                 Integer reqDpi = req.has("dpi") ? req.getInt("dpi") : null;
+                if (req.has("protect_sensitive")) {
+                    protectSensitive = req.getBoolean("protect_sensitive");
+                }
                 boolean resized = false;
                 synchronized (displayLock) {
                     boolean rotatedResize = vd.setMode(rot, scrOff, awake);
@@ -192,11 +224,17 @@ public final class IpcServer {
                 res.put("rotation", vd.getRotation());
                 res.put("screen_off", vd.isScreenOff());
                 res.put("keep_awake", vd.isKeepAwake());
+                res.put("protect_sensitive", protectSensitive);
                 return res;
+            }
+            case "sensitive_status":
+            case "display.sensitive_status": {
+                return apps.inspectSensitiveScreen(vd.getAndroidDisplayId(), true);
             }
             case "tap":
             case "input.tap": {
                 ensureDisplay();
+                enforceNotSensitive(req, false);
                 float x = (float) req.getDouble("x");
                 float y = (float) req.getDouble("y");
                 int dur = req.optInt("duration_ms", 50);
@@ -211,6 +249,7 @@ public final class IpcServer {
             case "swipe":
             case "input.swipe": {
                 ensureDisplay();
+                enforceNotSensitive(req, false);
                 boolean ok = input.swipe(
                     vd.getAndroidDisplayId(),
                     (float) req.getDouble("start_x"),
@@ -242,6 +281,7 @@ public final class IpcServer {
             case "type_text":
             case "input.text": {
                 ensureDisplay();
+                enforceNotSensitive(req, true);
                 boolean ok = input.typeText(
                     vd.getAndroidDisplayId(),
                     req.optString("text", ""),
@@ -304,6 +344,7 @@ public final class IpcServer {
                 res.put("dpi", vd.getDpi());
                 res.put("rotation", vd.getRotation());
                 res.put("frames_captured", capturer.getFrameCount());
+                res.put("protect_sensitive", protectSensitive);
                 res.put("pinned_packages", new JSONArray(apps.getPinnedPackages()));
                 return res;
             }

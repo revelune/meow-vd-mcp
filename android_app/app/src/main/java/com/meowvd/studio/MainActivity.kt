@@ -71,6 +71,9 @@ class MainActivity : ComponentActivity() {
             override fun onOpenHyperOsAutostartSettings() {
                 vm.privilegeManager.openHyperOsKeepAliveSettings(this@MainActivity)
             }
+            override fun onOpenOverlayPermissionSettings() {
+                com.meowvd.studio.overlay.AnnotationOverlayService.openOverlayPermissionSettings(this@MainActivity)
+            }
 
             override fun onUpdateMcpPort(port: Int) {
                 vm.settingsStore.updateMcpPort(port)

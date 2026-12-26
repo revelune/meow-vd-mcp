@@ -83,7 +83,8 @@ class MeowApplication : Application() {
             allowProxiedProvider = { cloudflaredManager.state.value.running },
             targetFpsProvider = { settingsStore.settings.value.vdFps },
             targetQualityProvider = { settingsStore.settings.value.vdQuality },
-            shellExecutor = { cmd -> execPrivilegedShell(cmd) }
+            shellExecutor = { cmd -> execPrivilegedShell(cmd) },
+            overlayContext = this
         )
     }
 

@@ -79,6 +79,7 @@ interface StudioActions {
     fun onApplyKeepAliveWhitelist()
     fun onOpenBatterySettings()
     fun onOpenHyperOsAutostartSettings()
+    fun onOpenOverlayPermissionSettings()
 
     fun onUpdateMcpPort(port: Int)
     fun onRotateBearerToken()

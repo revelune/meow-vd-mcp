@@ -108,7 +108,8 @@ class VdDaemonClient(
         keepAwake: Boolean? = null,
         width: Int? = null,
         height: Int? = null,
-        dpi: Int? = null
+        dpi: Int? = null,
+        protectSensitive: Boolean? = null
     ): JsonObject = rpc(
         method = "display.set_mode",
         params = buildJsonObject {
@@ -118,19 +119,24 @@ class VdDaemonClient(
             if (width != null) put("width", width.coerceIn(240, 3840))
             if (height != null) put("height", height.coerceIn(240, 3840))
             if (dpi != null) put("dpi", dpi.coerceIn(120, 640))
+            if (protectSensitive != null) put("protect_sensitive", protectSensitive)
         }
     )
+
+    suspend fun sensitiveStatus(): JsonObject = rpc("display.sensitive_status")
 
     suspend fun captureScreenshot(
         format: String = "jpeg",
         quality: Int = 75,
-        maxDimension: Int = 1280
+        maxDimension: Int = 1280,
+        allowSensitive: Boolean = false
     ): ScreenshotFrame = ioMutex.withLock {
         withContext(Dispatchers.IO) {
             val params = buildJsonObject {
                 put("format", format)
                 put("quality", quality.coerceIn(10, 100))
                 put("max_dimension", maxDimension.coerceAtLeast(64))
+                if (allowSensitive) put("allow_sensitive", true)
             }
             withReconnectLocked {
                 writeFrame(requireOutLocked(), TYPE_JSON, encodeEnvelope("display.screenshot", params))
@@ -178,13 +184,20 @@ class VdDaemonClient(
 
     suspend fun diagnostics(): JsonObject = rpc("display.diagnostics")
 
-    suspend fun tap(x: Float, y: Float, durationMs: Int = 50, count: Int = 1): JsonObject = rpc(
+    suspend fun tap(
+        x: Float,
+        y: Float,
+        durationMs: Int = 50,
+        count: Int = 1,
+        allowSensitive: Boolean = false
+    ): JsonObject = rpc(
         method = "input.tap",
         params = buildJsonObject {
             put("x", x.toDouble())
             put("y", y.toDouble())
             put("duration_ms", durationMs)
             put("count", count.coerceIn(1, 5))
+            if (allowSensitive) put("allow_sensitive", true)
         }
     )
 
@@ -194,7 +207,8 @@ class VdDaemonClient(
         endX: Float,
         endY: Float,
         durationMs: Int = 300,
-        steps: Int = 15
+        steps: Int = 15,
+        allowSensitive: Boolean = false
     ): JsonObject = rpc(
         method = "input.swipe",
         params = buildJsonObject {
@@ -204,6 +218,7 @@ class VdDaemonClient(
             put("end_y", endY.toDouble())
             put("duration_ms", durationMs)
             put("steps", steps)
+            if (allowSensitive) put("allow_sensitive", true)
         }
     )
 
@@ -218,13 +233,15 @@ class VdDaemonClient(
     suspend fun typeText(
         text: String,
         submit: Boolean = false,
-        clearFirst: Boolean = false
+        clearFirst: Boolean = false,
+        allowSensitive: Boolean = false
     ): JsonObject = rpc(
         method = "input.text",
         params = buildJsonObject {
             put("text", text)
             put("submit", submit)
             put("clear_first", clearFirst)
+            if (allowSensitive) put("allow_sensitive", true)
         }
     )
 

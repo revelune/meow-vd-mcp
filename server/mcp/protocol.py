@@ -4,15 +4,18 @@ Supports:
 - Streamable HTTP JSON-response mode (Cloudflare Quick Tunnel safe — never requires SSE).
 - Both 2026-07-28 (stateless `server/discover` + `Mcp-Method`/`Mcp-Name` headers)
   and 2025-11-25 / 2025-03-26 (stateful `initialize` + `Mcp-Session-Id`).
-- Complete 24-tool catalog covering virtual display, filesystem sandbox + HITL,
-  shell execution, approval polling, and system health.
+- Complete 28-tool catalog covering virtual display (including Skydive batch/cancel/annotate/sensitive_status),
+  filesystem sandbox + HITL, shell execution, approval polling, and system health.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
 import json
 import secrets
+import threading
 import time
 from typing import Any
 
@@ -33,9 +36,87 @@ SUPPORTED_PROTOCOL_VERSIONS = [
 
 SERVER_INFO = {
     "name": "meow-vd-mcp",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "title": "Meow Virtual Display MCP",
 }
+
+MAX_BATCH_ACTIONS = 20
+MAX_WAIT_MS = 5000
+
+TOOL_GROUPS: dict[str, str] = {
+    "display_create_or_get": "display",
+    "display_set_mode": "display",
+    "display_screenshot": "display",
+    "display_ui_tree": "display",
+    "display_diagnostics": "display",
+    "display_cancel": "display",
+    "display_batch_actions": "display",
+    "display_annotate": "display",
+    "display_sensitive_status": "display",
+    "display_tap": "input",
+    "display_swipe": "input",
+    "display_send_keys": "input",
+    "display_type_text": "input",
+    "display_list_apps": "app",
+    "display_launch_app": "app",
+    "display_pin_app": "app",
+    "fs_list_dir": "fs",
+    "fs_stat": "fs",
+    "fs_read_file": "fs",
+    "fs_write_file": "fs",
+    "fs_edit_file": "fs",
+    "fs_mkdir": "fs",
+    "fs_move": "fs",
+    "fs_delete": "fs",
+    "shell_exec": "shell",
+    "approval_status": "system",
+    "wait_for_approval": "system",
+    "system_health": "system",
+}
+
+
+def parse_tool_groups(raw: str | None) -> set[str] | None:
+    """Parse comma-separated tool group filter (e.g. 'display,input'). Returns None if empty."""
+    if not raw:
+        return None
+    groups = {part.strip().lower() for part in raw.split(",") if part.strip()}
+    return groups or None
+
+
+def _closed_loop_props() -> dict[str, Any]:
+    return {
+        "wait_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": MAX_WAIT_MS,
+            "description": "Optional settle delay in ms (0-5000) before capturing screen/UI tree.",
+        },
+        "return_screen": {
+            "type": "boolean",
+            "description": "If true, capture and return a screenshot after the action in the same call.",
+        },
+        "return_ui_tree": {
+            "type": "boolean",
+            "description": "If true, capture and return the UI hierarchy after the action in the same call.",
+        },
+        "format": {
+            "type": "string",
+            "enum": ["jpeg", "png", "webp"],
+            "description": "Optional screenshot format when return_screen is true.",
+        },
+        "quality": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 100,
+            "description": "Optional screenshot quality (10-100) when return_screen is true.",
+        },
+        "max_dimension": {
+            "type": "integer",
+            "minimum": 240,
+            "maximum": 2560,
+            "description": "Optional screenshot max side (240-2560) when return_screen is true.",
+        },
+    }
 
 
 def _tool_def(
@@ -68,9 +149,10 @@ def _tool_def(
 
 
 def build_tool_catalog() -> list[dict[str, Any]]:
-    """Build the 24-tool MCP catalog."""
+    """Build the 28-tool MCP catalog (24 legacy tools + 4 Skydive Phase 1+2 tools)."""
+    closed_loop = _closed_loop_props()
     return [
-        # --- Display (12 tools) ---
+        # --- Display & Input (16 tools) ---
         _tool_def(
             "display_create_or_get",
             "Create or retrieve an Android headless virtual display for agent operation. "
@@ -87,7 +169,7 @@ def build_tool_catalog() -> list[dict[str, Any]]:
         ),
         _tool_def(
             "display_set_mode",
-            "Configure virtual display rotation, resize, or hardware screen power mode (keep_awake / screen_off).",
+            "Configure virtual display rotation, resize, dpi, sensitive-screen guard, or hardware screen power mode (keep_awake / screen_off).",
             {
                 "display_id": {"type": "string", "default": "default"},
                 "rotation": {"type": "integer", "enum": [0, 90, 180, 270]},
@@ -96,12 +178,13 @@ def build_tool_catalog() -> list[dict[str, Any]]:
                 "dpi": {"type": "integer", "minimum": 120, "maximum": 640},
                 "screen_off": {"type": "boolean", "description": "Turn off physical panel while keeping VD alive."},
                 "keep_awake": {"type": "boolean", "description": "Enable keep-alive userActivity poke."},
+                "protect_sensitive": {"type": "boolean", "description": "Block screenshots and blind input on password/payment/keyguard screens."},
             },
         ),
         _tool_def(
             "display_screenshot",
-            "Capture a screenshot of the virtual display. Returns an MCP image block plus coordinate metadata "
-            "(screenshot_id, image_width, image_height, display_width, display_height, rotation) for accurate tapping.",
+            "Capture a screenshot of the virtual display. Returns an MCP image block plus coordinate and frame-change metadata "
+            "(screenshot_id, image_width, image_height, display_width, display_height, rotation, changed, sha256_prefix).",
             {
                 "display_id": {"type": "string", "default": "default"},
                 "format": {"type": "string", "enum": ["jpeg", "png", "webp"], "default": "jpeg"},
@@ -121,12 +204,99 @@ def build_tool_catalog() -> list[dict[str, Any]]:
             read_only=True,
         ),
         _tool_def(
+            "display_cancel",
+            "Immediately abort any in-flight display_batch_actions sequence (Skydive-style emergency stop).",
+            {},
+            idempotent=True,
+        ),
+        _tool_def(
+            "display_batch_actions",
+            "Execute a sequence of 1-20 virtual display actions in a single round trip "
+            "(tap, swipe, keys, text, wait, launch_app). Stops on first failure or display_cancel.",
+            {
+                "display_id": {"type": "string", "default": "default"},
+                "actions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_BATCH_ACTIONS,
+                    "description": "Ordered list of action objects. Each requires 'type': tap|swipe|keys|text|wait|launch_app.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": {"type": "string", "enum": ["tap", "swipe", "keys", "text", "wait", "launch_app"]},
+                            "x": {"type": "number", "description": "Tap X (pixels, or 0.0-1.0 when normalized=true)."},
+                            "y": {"type": "number", "description": "Tap Y (pixels, or 0.0-1.0 when normalized=true)."},
+                            "start_x": {"type": "number"},
+                            "start_y": {"type": "number"},
+                            "end_x": {"type": "number"},
+                            "end_y": {"type": "number"},
+                            "normalized": {"type": "boolean", "description": "If true, treat coordinates as 0.0-1.0 fractions of display width/height."},
+                            "coordinate_space": {"type": "string", "enum": ["normalized", "screenshot_px", "display_px"]},
+                            "screenshot_id": {"type": "string"},
+                            "duration_ms": {"type": "integer", "minimum": 10, "maximum": 5000},
+                            "steps": {"type": "integer", "minimum": 2, "maximum": 120},
+                            "count": {"type": "integer", "minimum": 1, "maximum": 5},
+                            "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
+                            "interval_ms": {"type": "integer", "minimum": 0, "maximum": 2000},
+                            "text": {"type": "string"},
+                            "submit": {"type": "boolean"},
+                            "clear_first": {"type": "boolean"},
+                            "ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS},
+                            "package_name": {"type": "string"},
+                            "activity": {"type": "string"},
+                            "force_stop_first": {"type": "boolean"},
+                            "exclude_from_recents": {"type": "boolean"},
+                        },
+                        "required": ["type"],
+                    },
+                },
+                **closed_loop,
+            },
+            required=["actions"],
+        ),
+        _tool_def(
+            "display_annotate",
+            "Add or clear transparent visual annotation overlays (circle, rect, arrow, text) on the virtual display.",
+            {
+                "display_id": {"type": "string", "default": "default"},
+                "action": {"type": "string", "enum": ["add", "clear"], "default": "add"},
+                "id": {"type": "string", "description": "Optional annotation ID (used to overwrite on add or remove a single item on clear)."},
+                "type": {"type": "string", "enum": ["circle", "rect", "arrow", "text"], "description": "Annotation shape type (for action=add)."},
+                "x": {"type": "number", "description": "Anchor X coordinate (0.0-1.0 when normalized=true)."},
+                "y": {"type": "number", "description": "Anchor Y coordinate (0.0-1.0 when normalized=true)."},
+                "x2": {"type": "number", "description": "End X coordinate for rect/arrow."},
+                "y2": {"type": "number", "description": "End Y coordinate for rect/arrow."},
+                "radius": {"type": "number", "description": "Circle radius (fraction when normalized=true, else px)."},
+                "text": {"type": "string", "description": "Callout text label (required for type=text)."},
+                "color": {"type": "string", "default": "#FF4D6D", "description": "Hex color string (e.g. #FF4D6D)."},
+                "stroke_width": {"type": "number", "minimum": 1, "maximum": 48, "default": 6.0},
+                "normalized": {"type": "boolean", "default": True, "description": "If true, coordinates are 0.0-1.0 fractions of display width/height."},
+                "ttl_ms": {"type": "integer", "minimum": 300, "maximum": 30000, "default": 4000},
+                "items": {
+                    "type": "array",
+                    "description": "Optional batch list of annotation objects when action=add.",
+                    "items": {"type": "object"},
+                },
+            },
+        ),
+        _tool_def(
+            "display_sensitive_status",
+            "Inspect whether the virtual display currently shows a sensitive screen (password field, payment, banking, keyguard).",
+            {
+                "display_id": {"type": "string", "default": "default"},
+            },
+            read_only=True,
+            idempotent=True,
+        ),
+        _tool_def(
             "display_tap",
-            "Tap or long-press on the virtual display. Supports normalized (0..1), screenshot_px, or display_px coordinates.",
+            "Tap or long-press on the virtual display. Supports normalized (0..1), screenshot_px, or display_px coordinates "
+            "and optional closed-loop return_screen/return_ui_tree.",
             {
                 "x": {"type": "number", "description": "X coordinate."},
                 "y": {"type": "number", "description": "Y coordinate."},
                 "display_id": {"type": "string", "default": "default"},
+                "normalized": {"type": "boolean", "description": "If true, x/y are 0.0-1.0 fractions of display width/height."},
                 "coordinate_space": {
                     "type": "string",
                     "enum": ["normalized", "screenshot_px", "display_px"],
@@ -135,22 +305,26 @@ def build_tool_catalog() -> list[dict[str, Any]]:
                 "screenshot_id": {"type": "string", "description": "ID returned by display_screenshot."},
                 "duration_ms": {"type": "integer", "minimum": 10, "maximum": 5000, "default": 50},
                 "count": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1},
+                **closed_loop,
             },
             required=["x", "y"],
         ),
         _tool_def(
             "display_swipe",
-            "Swipe or drag from (start_x, start_y) to (end_x, end_y) on the virtual display with smooth interpolation.",
+            "Swipe or drag from (start_x, start_y) to (end_x, end_y) on the virtual display with smooth interpolation "
+            "and optional closed-loop return_screen/return_ui_tree.",
             {
                 "start_x": {"type": "number"},
                 "start_y": {"type": "number"},
                 "end_x": {"type": "number"},
                 "end_y": {"type": "number"},
                 "display_id": {"type": "string", "default": "default"},
+                "normalized": {"type": "boolean", "description": "If true, coordinates are 0.0-1.0 fractions of display width/height."},
                 "coordinate_space": {"type": "string", "enum": ["normalized", "screenshot_px", "display_px"]},
                 "screenshot_id": {"type": "string"},
                 "duration_ms": {"type": "integer", "minimum": 30, "maximum": 5000, "default": 300},
                 "steps": {"type": "integer", "minimum": 2, "maximum": 120, "default": 15},
+                **closed_loop,
             },
             required=["start_x", "start_y", "end_x", "end_y"],
         ),
@@ -161,6 +335,7 @@ def build_tool_catalog() -> list[dict[str, Any]]:
                 "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
                 "display_id": {"type": "string", "default": "default"},
                 "interval_ms": {"type": "integer", "minimum": 0, "maximum": 2000, "default": 40},
+                **closed_loop,
             },
             required=["keys"],
         ),
@@ -169,10 +344,11 @@ def build_tool_catalog() -> list[dict[str, Any]]:
             "Type ASCII or Unicode/CJK text into the focused field on the virtual display. "
             "Uses KeyCharacterMap for ASCII and safe Clipboard snapshot/paste/restore for Unicode.",
             {
-                "text": {"type": "string", "minItems": 1},
+                "text": {"type": "string", "minLength": 1},
                 "display_id": {"type": "string", "default": "default"},
                 "submit": {"type": "boolean", "default": False, "description": "Press ENTER after typing."},
                 "clear_first": {"type": "boolean", "default": False, "description": "Select all and delete before typing."},
+                **closed_loop,
             },
             required=["text"],
         ),
@@ -195,6 +371,7 @@ def build_tool_catalog() -> list[dict[str, Any]]:
                 "display_id": {"type": "string", "default": "default"},
                 "force_stop_first": {"type": "boolean", "default": False},
                 "exclude_from_recents": {"type": "boolean", "default": True},
+                **closed_loop,
             },
             required=["package_name"],
         ),
@@ -409,10 +586,39 @@ class MCPServer:
         self._tools = build_tool_catalog()
         self._tool_names = {t["name"] for t in self._tools}
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._epoch_lock = threading.Lock()
+        self._action_epoch = 0
+        self._last_frame_hashes: dict[str, str] = {}
 
     @property
     def tools(self) -> list[dict[str, Any]]:
         return self._tools
+
+    def is_tool_allowed(self, name: str, filter_groups: set[str] | None) -> bool:
+        if filter_groups is None:
+            return True
+        group = TOOL_GROUPS.get(name)
+        return group is not None and group in filter_groups
+
+    def list_tools(self, filter_groups: set[str] | None = None) -> list[dict[str, Any]]:
+        if filter_groups is None:
+            return list(self._tools)
+        return [t for t in self._tools if self.is_tool_allowed(t["name"], filter_groups)]
+
+    def _get_action_epoch(self) -> int:
+        with self._epoch_lock:
+            return self._action_epoch
+
+    def _bump_action_epoch(self) -> int:
+        with self._epoch_lock:
+            self._action_epoch += 1
+            return self._action_epoch
+
+    def _effective_coordinate_space(self, args: dict[str, Any]) -> str | None:
+        if args.get("normalized") is True:
+            return "normalized"
+        raw_space = args.get("coordinate_space")
+        return str(raw_space) if raw_space is not None else None
 
     def create_session(self, protocol_version: str) -> str:
         sid = f"mcp_{secrets.token_urlsafe(18)}"
@@ -455,6 +661,7 @@ class MCPServer:
         *,
         session_id: str | None = None,
         protocol_header: str | None = None,
+        filter_groups: set[str] | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, str]]:
         """Process a single JSON-RPC 2.0 request/notification.
 
@@ -512,7 +719,7 @@ class MCPServer:
                         "protocolVersion": ver,
                         "serverInfo": SERVER_INFO,
                         "capabilities": {"tools": {"listChanged": False}},
-                        "tools": self._tools,
+                        "tools": self.list_tools(filter_groups),
                     },
                 ),
                 headers,
@@ -522,7 +729,7 @@ class MCPServer:
             return self._jsonrpc_ok(req_id, {}), headers
 
         if method == "tools/list":
-            return self._jsonrpc_ok(req_id, {"tools": self._tools}), headers
+            return self._jsonrpc_ok(req_id, {"tools": self.list_tools(filter_groups)}), headers
 
         if method == "resources/list":
             return self._jsonrpc_ok(req_id, {"resources": []}), headers
@@ -537,32 +744,272 @@ class MCPServer:
                 return self._jsonrpc_err(req_id, -32602, f"Unknown tool: {tool_name}"), headers
             if not isinstance(arguments, dict):
                 return self._jsonrpc_err(req_id, -32602, "Tool arguments must be an object"), headers
+            if filter_groups is not None and not self.is_tool_allowed(tool_name, filter_groups):
+                err_msg = f"Tool '{tool_name}' is disabled by tool group filter"
+                return (
+                    self._jsonrpc_ok(
+                        req_id,
+                        {
+                            "content": [{"type": "text", "text": err_msg}],
+                            "structuredContent": {"status": "error", "code": "TOOL_GROUP_DISABLED", "message": err_msg},
+                            "isError": True,
+                        },
+                    ),
+                    headers,
+                )
             result = await self.call_tool(tool_name, arguments)
             return self._jsonrpc_ok(req_id, result), headers
 
         return self._jsonrpc_err(req_id, -32601, f"Method not found: {method}"), headers
+
+    async def _capture_tracked_screenshot(
+        self,
+        *,
+        display_id: str = "default",
+        fmt: str = "jpeg",
+        quality: int = 80,
+        max_dimension: int = 1280,
+    ) -> tuple[bytes, str, dict[str, Any]]:
+        clamped_quality = max(10, min(100, int(quality)))
+        clamped_max_dim = max(240, min(2560, int(max_dimension)))
+        raw, meta = await self.display.screenshot(
+            display_id=display_id,
+            fmt=fmt,
+            quality=clamped_quality,
+            max_dimension=clamped_max_dim,
+        )
+        meta_dict = meta.to_dict()
+        if "sha256_prefix" not in meta_dict or "changed" not in meta_dict:
+            prefix = hashlib.sha256(raw).digest()[:8].hex()
+            prev = self._last_frame_hashes.get(display_id)
+            self._last_frame_hashes[display_id] = prefix
+            meta_dict["sha256_prefix"] = prefix
+            meta_dict["changed"] = (prev is None) or (prev != prefix)
+        else:
+            self._last_frame_hashes[display_id] = str(meta_dict["sha256_prefix"])
+        mime = meta.mime_type or f"image/{fmt}"
+        return raw, mime, meta_dict
+
+    async def _build_action_response(
+        self,
+        result: dict[str, Any],
+        args: dict[str, Any],
+        *,
+        display_id: str = "default",
+        default_wait_ms: int = 150,
+        is_error: bool = False,
+    ) -> dict[str, Any]:
+        return_screen = bool(args.get("return_screen", False))
+        return_ui_tree = bool(args.get("return_ui_tree", False))
+        raw_wait = args.get("wait_ms")
+        if raw_wait is not None:
+            wait_ms = max(0, min(MAX_WAIT_MS, int(raw_wait)))
+        elif return_screen or return_ui_tree:
+            wait_ms = max(0, min(MAX_WAIT_MS, int(default_wait_ms)))
+        else:
+            wait_ms = 0
+        if wait_ms > 0:
+            await asyncio.sleep(wait_ms / 1000.0)
+
+        blocks: list[dict[str, Any]] = [
+            {"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}
+        ]
+        structured = dict(result)
+
+        if return_screen:
+            try:
+                raw, mime, meta_dict = await self._capture_tracked_screenshot(
+                    display_id=display_id,
+                    fmt=str(args.get("format", "jpeg")),
+                    quality=int(args.get("quality", 80)),
+                    max_dimension=int(args.get("max_dimension", 1280)),
+                )
+                blocks.append({"type": "image", "data": base64.b64encode(raw).decode("ascii"), "mimeType": mime})
+                blocks.append({"type": "text", "text": json.dumps(meta_dict, ensure_ascii=False)})
+                structured["screenshot"] = meta_dict
+            except Exception as exc:
+                err_text = f"{type(exc).__name__}: {exc}"
+                blocks.append({"type": "text", "text": json.dumps({"screen_error": err_text}, ensure_ascii=False)})
+                structured["screen_error"] = err_text
+
+        if return_ui_tree:
+            try:
+                tree = await self.display.ui_tree(
+                    display_id=display_id,
+                    max_depth=max(1, min(32, int(args.get("max_depth", 10)))),
+                    include_invisible=False,
+                )
+                blocks.append({"type": "text", "text": json.dumps({"ui_tree": tree}, ensure_ascii=False)})
+                structured["ui_tree"] = tree
+            except Exception as exc:
+                err_text = f"{type(exc).__name__}: {exc}"
+                blocks.append({"type": "text", "text": json.dumps({"ui_tree_error": err_text}, ensure_ascii=False)})
+                structured["ui_tree_error"] = err_text
+
+        return {
+            "content": blocks,
+            "structuredContent": structured,
+            "isError": is_error,
+        }
+
+    async def _sleep_interruptible(self, ms: int, start_epoch: int) -> bool:
+        """Sleep up to `ms` milliseconds, returning True if aborted by display_cancel."""
+        remaining = max(0, min(MAX_WAIT_MS, ms)) / 1000.0
+        while remaining > 0.0:
+            if self._get_action_epoch() != start_epoch:
+                return True
+            slice_s = min(0.025, remaining)
+            await asyncio.sleep(slice_s)
+            remaining -= slice_s
+        return self._get_action_epoch() != start_epoch
+
+    async def _execute_batch_step(
+        self,
+        step_type: str,
+        step: dict[str, Any],
+        display_id: str,
+        start_epoch: int,
+    ) -> tuple[bool, bool, str]:
+        """Execute one batch step. Returns `(ok, aborted, detail)`."""
+        try:
+            step_display = str(step.get("display_id", display_id))
+            if step_type == "tap":
+                if "x" not in step or "y" not in step:
+                    return False, False, "Missing x or y"
+                res = await self.display.tap(
+                    float(step["x"]),
+                    float(step["y"]),
+                    display_id=step_display,
+                    coordinate_space=self._effective_coordinate_space(step),
+                    screenshot_id=step.get("screenshot_id"),
+                    duration_ms=max(10, min(5000, int(step.get("duration_ms", 50)))),
+                    count=max(1, min(5, int(step.get("count", 1)))),
+                )
+                return True, False, f"tap({res.get('mapped_display_x')},{res.get('mapped_display_y')})"
+
+            if step_type == "swipe":
+                for key in ("start_x", "start_y", "end_x", "end_y"):
+                    if key not in step:
+                        return False, False, f"Missing {key}"
+                res = await self.display.swipe(
+                    float(step["start_x"]),
+                    float(step["start_y"]),
+                    float(step["end_x"]),
+                    float(step["end_y"]),
+                    display_id=step_display,
+                    coordinate_space=self._effective_coordinate_space(step),
+                    screenshot_id=step.get("screenshot_id"),
+                    duration_ms=max(30, min(5000, int(step.get("duration_ms", 300)))),
+                    steps=max(2, min(120, int(step.get("steps", 15)))),
+                )
+                return True, False, f"swipe({res.get('mapped_start')}->{res.get('mapped_end')})"
+
+            if step_type == "keys":
+                keys = step.get("keys")
+                if not isinstance(keys, list) or not keys:
+                    return False, False, "Missing or empty keys"
+                await self.display.send_keys(
+                    [str(k) for k in keys],
+                    display_id=step_display,
+                    interval_ms=max(0, min(2000, int(step.get("interval_ms", 40)))),
+                )
+                return True, False, f"keys={','.join(str(k) for k in keys)}"
+
+            if step_type == "text":
+                if "text" not in step or step["text"] is None:
+                    return False, False, "Missing text"
+                text = str(step["text"])
+                await self.display.type_text(
+                    text,
+                    display_id=step_display,
+                    submit=bool(step.get("submit", False)),
+                    clear_first=bool(step.get("clear_first", False)),
+                )
+                return True, False, f"text({len(text)} chars)"
+
+            if step_type == "wait":
+                ms = max(0, min(MAX_WAIT_MS, int(step.get("ms", 250))))
+                aborted = await self._sleep_interruptible(ms, start_epoch)
+                if aborted:
+                    return False, True, f"aborted during wait({ms}ms)"
+                return True, False, f"wait({ms}ms)"
+
+            if step_type == "launch_app":
+                pkg = step.get("package_name")
+                if not pkg:
+                    return False, False, "Missing package_name"
+                await self.display.launch_app(
+                    package_name=str(pkg),
+                    activity=step.get("activity"),
+                    display_id=step_display,
+                    force_stop_first=bool(step.get("force_stop_first", False)),
+                    exclude_from_recents=bool(step.get("exclude_from_recents", True)),
+                )
+                return True, False, f"launch({pkg})"
+
+            return False, False, f"Unsupported batch action type: {step_type}"
+        except Exception as exc:
+            return False, False, f"{type(exc).__name__}: {exc}"
+
+    async def _run_batch_actions(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        actions = args.get("actions")
+        if not isinstance(actions, list) or not actions:
+            raise ValueError("actions must be a non-empty array.")
+        if len(actions) > MAX_BATCH_ACTIONS:
+            raise ValueError(f"actions exceeds max limit of {MAX_BATCH_ACTIONS}.")
+        display_id = str(args.get("display_id", "default"))
+        start_epoch = self._get_action_epoch()
+        step_results: list[dict[str, Any]] = []
+        aborted = False
+        failed = False
+
+        for idx, step in enumerate(actions):
+            if self._get_action_epoch() != start_epoch:
+                aborted = True
+                break
+            if not isinstance(step, dict):
+                step_results.append({"index": idx, "ok": False, "error": "Step must be a JSON object"})
+                failed = True
+                break
+            step_type = str(step.get("type", ""))
+            ok, step_aborted, detail = await self._execute_batch_step(step_type, step, display_id, start_epoch)
+            if step_aborted:
+                aborted = True
+                break
+            step_results.append({"index": idx, "type": step_type, "ok": ok, "detail": detail})
+            if not ok:
+                failed = True
+                break
+
+        summary = {
+            "ok": (not failed and not aborted),
+            "aborted": aborted,
+            "completed": sum(1 for s in step_results if s["ok"]),
+            "total": len(actions),
+            "steps": step_results,
+        }
+        return summary, failed
 
     async def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Dispatch a tool call and return an MCP CallToolResult."""
         t0 = time.monotonic()
         try:
             if name == "display_screenshot":
-                raw, meta = await self.display.screenshot(
-                    display_id=str(args.get("display_id", "default")),
+                display_id = str(args.get("display_id", "default"))
+                raw, mime, meta_dict = await self._capture_tracked_screenshot(
+                    display_id=display_id,
                     fmt=str(args.get("format", "jpeg")),
                     quality=int(args.get("quality", 80)),
                     max_dimension=int(args.get("max_dimension", 1280)),
                 )
-                mime = meta.mime_type or "image/jpeg"
                 b64 = base64.b64encode(raw).decode("ascii")
-                meta_dict = meta.to_dict()
                 ms = int((time.monotonic() - t0) * 1000)
                 self.audit.record(
                     "display_screenshot",
                     name,
                     "ok",
                     ms,
-                    f"Captured {meta.image_width}x{meta.image_height} ({mime}, {len(raw)}B)",
+                    f"Captured {meta_dict['image_width']}x{meta_dict['image_height']} ({mime}, {len(raw)}B, changed={meta_dict.get('changed')})",
                     meta_dict,
                 )
                 return {
@@ -573,6 +1020,75 @@ class MCPServer:
                     "structuredContent": meta_dict,
                     "isError": False,
                 }
+
+            if name in (
+                "display_batch_actions",
+                "display_tap",
+                "display_swipe",
+                "display_send_keys",
+                "display_type_text",
+                "display_launch_app",
+            ):
+                display_id = str(args.get("display_id", "default"))
+                is_error = False
+                default_wait_ms = 150
+                if name == "display_batch_actions":
+                    data, is_error = await self._run_batch_actions(args)
+                elif name == "display_tap":
+                    data = await self.display.tap(
+                        float(args["x"]),
+                        float(args["y"]),
+                        display_id=display_id,
+                        coordinate_space=self._effective_coordinate_space(args),
+                        screenshot_id=args.get("screenshot_id"),
+                        duration_ms=int(args.get("duration_ms", 50)),
+                        count=int(args.get("count", 1)),
+                    )
+                elif name == "display_swipe":
+                    data = await self.display.swipe(
+                        float(args["start_x"]),
+                        float(args["start_y"]),
+                        float(args["end_x"]),
+                        float(args["end_y"]),
+                        display_id=display_id,
+                        coordinate_space=self._effective_coordinate_space(args),
+                        screenshot_id=args.get("screenshot_id"),
+                        duration_ms=int(args.get("duration_ms", 300)),
+                        steps=int(args.get("steps", 15)),
+                    )
+                elif name == "display_send_keys":
+                    data = await self.display.send_keys(
+                        [str(k) for k in args["keys"]],
+                        display_id=display_id,
+                        interval_ms=int(args.get("interval_ms", 40)),
+                    )
+                elif name == "display_type_text":
+                    data = await self.display.type_text(
+                        str(args["text"]),
+                        display_id=display_id,
+                        submit=bool(args.get("submit", False)),
+                        clear_first=bool(args.get("clear_first", False)),
+                    )
+                else:  # display_launch_app
+                    default_wait_ms = 450
+                    data = await self.display.launch_app(
+                        package_name=str(args["package_name"]),
+                        activity=args.get("activity"),
+                        display_id=display_id,
+                        force_stop_first=bool(args.get("force_stop_first", False)),
+                        exclude_from_recents=bool(args.get("exclude_from_recents", True)),
+                    )
+                result = await self._build_action_response(
+                    data,
+                    args,
+                    display_id=display_id,
+                    default_wait_ms=default_wait_ms,
+                    is_error=is_error,
+                )
+                ms = int((time.monotonic() - t0) * 1000)
+                status = "aborted" if data.get("aborted") else ("error" if is_error else str(data.get("status", "ok")))
+                self.audit.record("mcp_tool", name, status, ms, f"{name} -> {status}", {"args_keys": sorted(args.keys())})
+                return result
 
             data = await self._dispatch_json_tool(name, args)
             ms = int((time.monotonic() - t0) * 1000)
@@ -619,54 +1135,39 @@ class MCPServer:
             return await self.display.set_mode(**args)
         if name == "display_ui_tree":
             return await self.display.ui_tree(**args)
-        if name == "display_tap":
-            return await self.display.tap(
-                float(args["x"]),
-                float(args["y"]),
-                display_id=str(args.get("display_id", "default")),
-                coordinate_space=args.get("coordinate_space"),
-                screenshot_id=args.get("screenshot_id"),
-                duration_ms=int(args.get("duration_ms", 50)),
-                count=int(args.get("count", 1)),
+        if name == "display_cancel":
+            next_epoch = self._bump_action_epoch()
+            return {"ok": True, "aborted": True, "epoch": next_epoch}
+        if name == "display_annotate":
+            action = str(args.get("action", "add")).strip().lower()
+            display_id = str(args.get("display_id", "default"))
+            if action == "clear":
+                return self.display.clear_annotations(display_id=display_id, annotation_id=args.get("id"))
+            if action != "add":
+                raise ValueError(f"Unsupported display_annotate action '{action}'. Expected 'add' or 'clear'.")
+            return self.display.annotate(
+                display_id=display_id,
+                annotation_type=args.get("type") or args.get("shape"),
+                x=float(args["x"]) if args.get("x") is not None else None,
+                y=float(args["y"]) if args.get("y") is not None else None,
+                x2=float(args["x2"]) if args.get("x2") is not None else None,
+                y2=float(args["y2"]) if args.get("y2") is not None else None,
+                radius=float(args["radius"]) if args.get("radius") is not None else None,
+                text=str(args["text"]) if args.get("text") is not None else None,
+                color=str(args.get("color", "#FF4D6D")),
+                stroke_width=float(args.get("stroke_width", 6.0)),
+                normalized=bool(args.get("normalized", True)),
+                ttl_ms=int(args.get("ttl_ms", 4000)),
+                annotation_id=args.get("id"),
+                items=args.get("items"),
             )
-        if name == "display_swipe":
-            return await self.display.swipe(
-                float(args["start_x"]),
-                float(args["start_y"]),
-                float(args["end_x"]),
-                float(args["end_y"]),
-                display_id=str(args.get("display_id", "default")),
-                coordinate_space=args.get("coordinate_space"),
-                screenshot_id=args.get("screenshot_id"),
-                duration_ms=int(args.get("duration_ms", 300)),
-                steps=int(args.get("steps", 15)),
-            )
-        if name == "display_send_keys":
-            return await self.display.send_keys(
-                [str(k) for k in args["keys"]],
-                display_id=str(args.get("display_id", "default")),
-                interval_ms=int(args.get("interval_ms", 40)),
-            )
-        if name == "display_type_text":
-            return await self.display.type_text(
-                str(args["text"]),
-                display_id=str(args.get("display_id", "default")),
-                submit=bool(args.get("submit", False)),
-                clear_first=bool(args.get("clear_first", False)),
-            )
+        if name == "display_sensitive_status":
+            return await self.display.sensitive_status(str(args.get("display_id", "default")))
         if name == "display_list_apps":
             return await self.display.list_apps(
                 query=args.get("query"),
                 include_system=bool(args.get("include_system", False)),
                 limit=int(args.get("limit", 100)),
-            )
-        if name == "display_launch_app":
-            return await self.display.launch_app(
-                package_name=str(args["package_name"]),
-                activity=args.get("activity"),
-                display_id=str(args.get("display_id", "default")),
-                force_stop_first=bool(args.get("force_stop_first", False)),
-                exclude_from_recents=bool(args.get("exclude_from_recents", True)),
             )
         if name == "display_pin_app":
             return await self.display.pin_app(

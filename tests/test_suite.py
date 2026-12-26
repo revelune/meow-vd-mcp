@@ -2,18 +2,61 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
-from starlette.testclient import TestClient
-
-from server.app import AppRuntime, create_app
 from server.config import ServerConfig
+from server.display.driver import AndroidDaemonDriver, MockDisplayDriver
+from server.mcp.protocol import MCPServer, TOOL_GROUPS, parse_tool_groups
+from server.security.approval_queue import ApprovalQueue
+from server.security.audit import AuditLogger
+from server.security.fs_sandbox import FileSandbox
+from server.security.shell_runner import ShellRunner
+from server.tunnel.cloudflare import CloudflareTunnelSupervisor
+
+try:
+    from starlette.testclient import TestClient
+    from server.app import AppRuntime, create_app
+    HAS_STARLETTE = True
+except ModuleNotFoundError:
+    TestClient = None  # type: ignore[assignment]
+    AppRuntime = None  # type: ignore[assignment]
+    create_app = None  # type: ignore[assignment]
+    HAS_STARLETTE = False
+
+LEGACY_24_TOOLS = {
+    "display_create_or_get",
+    "display_set_mode",
+    "display_screenshot",
+    "display_ui_tree",
+    "display_tap",
+    "display_swipe",
+    "display_send_keys",
+    "display_type_text",
+    "display_list_apps",
+    "display_launch_app",
+    "display_pin_app",
+    "display_diagnostics",
+    "fs_list_dir",
+    "fs_stat",
+    "fs_read_file",
+    "fs_write_file",
+    "fs_edit_file",
+    "fs_mkdir",
+    "fs_move",
+    "fs_delete",
+    "shell_exec",
+    "approval_status",
+    "wait_for_approval",
+    "system_health",
+}
 
 
+@unittest.skipUnless(HAS_STARLETTE, "starlette/httpx not installed in this environment")
 class MeowVdMcpTestSuite(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -109,8 +152,8 @@ class MeowVdMcpTestSuite(unittest.TestCase):
         )
         self.assertEqual(r_new.status_code, 200)
 
-    # --- 2. MCP Protocol & 24-Tool Catalog ---
-    def test_mcp_protocol_versions_and_24_tools(self) -> None:
+    # --- 2. MCP Protocol & 28-Tool Catalog ---
+    def test_mcp_protocol_versions_and_28_tools(self) -> None:
         init_r = self._mcp("initialize", {"protocolVersion": "2025-11-25"})
         self.assertEqual(init_r.status_code, 200)
         self.assertIn("mcp-session-id", init_r.headers)
@@ -119,10 +162,37 @@ class MeowVdMcpTestSuite(unittest.TestCase):
         disc_r = self._mcp("server/discover", {}, headers={"MCP-Protocol-Version": "2026-07-28"})
         self.assertEqual(disc_r.status_code, 200)
         tools = disc_r.json()["result"]["tools"]
-        self.assertEqual(len(tools), 24)
+        self.assertEqual(len(tools), 28)
+        self.assertTrue(LEGACY_24_TOOLS.issubset({t["name"] for t in tools}))
 
         list_r = self._mcp("tools/list")
-        self.assertEqual(len(list_r.json()["result"]["tools"]), 24)
+        self.assertEqual(len(list_r.json()["result"]["tools"]), 28)
+
+        # Tool group filter via header and query param
+        filt_hdr = self._mcp("tools/list", headers={"X-Meow-Tool-Groups": "display"})
+        self.assertEqual(filt_hdr.status_code, 200)
+        hdr_names = {t["name"] for t in filt_hdr.json()["result"]["tools"]}
+        self.assertIn("display_batch_actions", hdr_names)
+        self.assertNotIn("shell_exec", hdr_names)
+
+        filt_q = self.client.post(
+            "/mcp?groups=fs,system",
+            json={"jsonrpc": "2.0", "id": 9, "method": "tools/list"},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(filt_q.status_code, 200)
+        q_names = {t["name"] for t in filt_q.json()["result"]["tools"]}
+        self.assertIn("fs_read_file", q_names)
+        self.assertIn("system_health", q_names)
+        self.assertNotIn("display_tap", q_names)
+
+        blocked_call = self._mcp(
+            "tools/call",
+            {"name": "shell_exec", "arguments": {"command": "echo nope"}},
+            headers={"X-Meow-Tool-Groups": "display"},
+        )
+        self.assertEqual(blocked_call.status_code, 200)
+        self.assertTrue(blocked_call.json()["result"]["isError"])
 
     # --- 3. Virtual Display Tools ---
     def test_virtual_display_end_to_end(self) -> None:
@@ -299,6 +369,384 @@ class MeowVdMcpTestSuite(unittest.TestCase):
 
         health = self._call_tool("system_health", {})
         self.assertEqual(health["structuredContent"]["status"], "ok")
+
+
+class SkydivePhaseParityTestSuite(unittest.IsolatedAsyncioTestCase):
+    """Stdlib-only tests for MCPServer + MockDisplayDriver Skydive Phase 1+2 parity."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        workspace = root / "workspace"
+        state = root / "state"
+        workspace.mkdir()
+        state.mkdir()
+
+        self.cfg = ServerConfig(
+            host="127.0.0.1",
+            port=18998,
+            workspace_dir=workspace,
+            state_dir=state,
+            display_driver="mock",
+        )
+        self.audit = AuditLogger(self.cfg.audit_log_file)
+        self.approvals = ApprovalQueue(
+            audit=self.audit,
+            base_url_fn=self.cfg.effective_base_url,
+            workspace_root_fn=lambda: str(self.cfg.workspace_dir.resolve()),
+            default_ttl_seconds=60,
+            enable_termux_notify=False,
+        )
+        self.fs = FileSandbox(
+            workspace_root=self.cfg.workspace_dir,
+            state_dir=self.cfg.state_dir,
+            approvals=self.approvals,
+            audit=self.audit,
+        )
+        self.shell = ShellRunner(
+            workspace_root=self.cfg.workspace_dir,
+            approvals=self.approvals,
+            audit=self.audit,
+        )
+        self.display = MockDisplayDriver(width=720, height=1280, dpi=240)
+        self.tunnel = CloudflareTunnelSupervisor(
+            app_port=self.cfg.port,
+            state_dir=self.cfg.state_dir,
+            audit=self.audit,
+        )
+        self.mcp = MCPServer(
+            config=self.cfg,
+            display=self.display,
+            fs_sandbox=self.fs,
+            shell_runner=self.shell,
+            approvals=self.approvals,
+            audit=self.audit,
+            tunnel=self.tunnel,
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    async def _rpc(self, method: str, params: dict | None = None, filter_groups: set[str] | None = None):
+        resp, _hdrs = await self.mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+            filter_groups=filter_groups,
+        )
+        self.assertIsNotNone(resp)
+        return resp
+
+    async def _call(self, name: str, arguments: dict | None = None, filter_groups: set[str] | None = None):
+        resp = await self._rpc("tools/call", {"name": name, "arguments": arguments or {}}, filter_groups=filter_groups)
+        self.assertIn("result", resp, msg=str(resp))
+        return resp["result"]
+
+    async def test_catalog_backwards_compat_and_groups(self) -> None:
+        tools = self.mcp.list_tools()
+        names = {t["name"] for t in tools}
+        self.assertEqual(len(tools), 28)
+        self.assertTrue(LEGACY_24_TOOLS.issubset(names))
+        self.assertTrue(
+            {
+                "display_batch_actions",
+                "display_cancel",
+                "display_annotate",
+                "display_sensitive_status",
+            }.issubset(names)
+        )
+        self.assertEqual(set(TOOL_GROUPS.keys()), names)
+
+        # Tool group parsing and filtering
+        self.assertIsNone(parse_tool_groups(None))
+        self.assertIsNone(parse_tool_groups(" , , "))
+        parsed = parse_tool_groups(" Display, INPUT ")
+        self.assertEqual(parsed, {"display", "input"})
+
+        filtered = (await self._rpc("tools/list", filter_groups=parsed))["result"]["tools"]
+        fnames = {t["name"] for t in filtered}
+        self.assertIn("display_batch_actions", fnames)
+        self.assertIn("display_tap", fnames)
+        self.assertNotIn("fs_write_file", fnames)
+        self.assertNotIn("shell_exec", fnames)
+
+        disc = (await self._rpc("server/discover", filter_groups={"display"}))["result"]["tools"]
+        dnames = {t["name"] for t in disc}
+        self.assertIn("display_annotate", dnames)
+        self.assertNotIn("display_tap", dnames)
+
+        blocked = await self._call("shell_exec", {"command": "echo hi"}, filter_groups={"display"})
+        self.assertTrue(blocked["isError"])
+        self.assertIn("tool group filter", blocked["content"][0]["text"])
+
+    async def test_screenshot_metadata_and_changed_detection(self) -> None:
+        shot1 = await self._call("display_screenshot", {"format": "jpeg", "quality": 80, "max_dimension": 640})
+        self.assertFalse(shot1["isError"])
+        m1 = shot1["structuredContent"]
+        self.assertEqual(m1["display_width"], 720)
+        self.assertEqual(m1["display_height"], 1280)
+        self.assertEqual(m1["width"], m1["image_width"])
+        self.assertEqual(m1["height"], m1["image_height"])
+        self.assertEqual(m1["bytes"], m1["byte_size"])
+        self.assertTrue(m1["changed"])
+        self.assertEqual(len(m1["sha256_prefix"]), 16)
+
+        # Second identical screenshot reports changed=False
+        shot2 = await self._call("display_screenshot", {"format": "jpeg", "quality": 80, "max_dimension": 640})
+        m2 = shot2["structuredContent"]
+        self.assertFalse(m2["changed"])
+        self.assertEqual(m2["sha256_prefix"], m1["sha256_prefix"])
+
+        # After an input action, frame changes
+        tap = await self._call("display_tap", {"x": 0.25, "y": 0.2, "normalized": True})
+        self.assertFalse(tap["isError"])
+        shot3 = await self._call("display_screenshot", {"format": "jpeg", "quality": 80, "max_dimension": 640})
+        m3 = shot3["structuredContent"]
+        self.assertTrue(m3["changed"])
+        self.assertNotEqual(m3["sha256_prefix"], m1["sha256_prefix"])
+
+    async def test_normalized_coords_and_closed_loop_actions(self) -> None:
+        tap = await self._call(
+            "display_tap",
+            {
+                "x": 0.5,
+                "y": 0.5,
+                "normalized": True,
+                "duration_ms": 120,
+                "wait_ms": 0,
+                "return_screen": True,
+                "return_ui_tree": True,
+            },
+        )
+        self.assertFalse(tap["isError"])
+        sc = tap["structuredContent"]
+        self.assertEqual(sc["effective_coordinate_space"], "normalized")
+        self.assertEqual(sc["mapped_display_x"], round(0.5 * 719))
+        self.assertEqual(sc["mapped_display_y"], round(0.5 * 1279))
+        self.assertEqual(sc["duration_ms"], 120)
+        self.assertIn("screenshot", sc)
+        self.assertTrue(sc["screenshot"]["changed"])
+        self.assertIn("ui_tree", sc)
+        types = [block["type"] for block in tap["content"]]
+        self.assertEqual(types, ["text", "image", "text", "text"])
+
+        # Out-of-range normalized coordinate rejected
+        bad = await self._call("display_tap", {"x": 1.2, "y": 0.5, "normalized": True})
+        self.assertTrue(bad["isError"])
+
+        # Swipe with normalized=True + closed-loop
+        sw = await self._call(
+            "display_swipe",
+            {
+                "start_x": 0.5,
+                "start_y": 0.8,
+                "end_x": 0.5,
+                "end_y": 0.2,
+                "normalized": True,
+                "wait_ms": 0,
+                "return_screen": True,
+            },
+        )
+        self.assertFalse(sw["isError"])
+        self.assertEqual(sw["structuredContent"]["mapped_start"], [round(0.5 * 719), round(0.8 * 1279)])
+        self.assertEqual(sw["structuredContent"]["mapped_end"], [round(0.5 * 719), round(0.2 * 1279)])
+        self.assertIn("screenshot", sw["structuredContent"])
+
+        # Keys, text, launch_app closed-loop
+        keys = await self._call("display_send_keys", {"keys": ["HOME"], "wait_ms": 0, "return_ui_tree": True})
+        self.assertFalse(keys["isError"])
+        self.assertIn("ui_tree", keys["structuredContent"])
+
+        txt = await self._call("display_type_text", {"text": "Skydive 喵", "submit": True, "wait_ms": 0, "return_screen": True})
+        self.assertFalse(txt["isError"])
+        self.assertTrue(txt["structuredContent"]["screenshot"]["changed"])
+
+        launch = await self._call(
+            "display_launch_app",
+            {"package_name": "com.android.settings", "wait_ms": 0, "return_screen": True, "return_ui_tree": True},
+        )
+        self.assertFalse(launch["isError"])
+        self.assertEqual(launch["structuredContent"]["ui_tree"]["package_name"], "com.android.settings")
+
+    async def test_display_set_mode_extended_fields_and_sensitive_status(self) -> None:
+        st = await self._call("display_sensitive_status", {})
+        self.assertFalse(st["isError"])
+        self.assertFalse(st["structuredContent"]["sensitive"])
+        self.assertTrue(st["structuredContent"]["protect_sensitive"])
+
+        mode = await self._call(
+            "display_set_mode",
+            {
+                "width": 1080,
+                "height": 2400,
+                "dpi": 420,
+                "rotation": 90,
+                "screen_off": True,
+                "keep_awake": False,
+                "protect_sensitive": False,
+            },
+        )
+        self.assertFalse(mode["isError"])
+        ms = mode["structuredContent"]
+        self.assertEqual(ms["width"], 2400)
+        self.assertEqual(ms["height"], 1080)
+        self.assertEqual(ms["dpi"], 420)
+        self.assertEqual(ms["rotation"], 90)
+        self.assertTrue(ms["screen_off"])
+        self.assertFalse(ms["keep_awake"])
+        self.assertFalse(ms["protect_sensitive"])
+
+        st2 = await self._call("display_sensitive_status", {})
+        self.assertFalse(st2["structuredContent"]["protect_sensitive"])
+
+        # AndroidDaemonDriver fallback when daemon lacks display.sensitive_status RPC
+        daemon = AndroidDaemonDriver("tcp://127.0.0.1:1")
+        fallback = await daemon.sensitive_status("default")
+        self.assertFalse(fallback["sensitive"])
+        self.assertFalse(fallback["supported"])
+        self.assertIn("error", fallback)
+
+    async def test_batch_actions_stops_on_error_and_closed_loop(self) -> None:
+        ok_res = await self._call(
+            "display_batch_actions",
+            {
+                "actions": [
+                    {"type": "launch_app", "package_name": "com.meow.notes"},
+                    {"type": "wait", "ms": 10},
+                    {"type": "tap", "x": 0.5, "y": 0.5, "normalized": True},
+                    {"type": "swipe", "start_x": 0.2, "start_y": 0.8, "end_x": 0.2, "end_y": 0.2, "normalized": True},
+                    {"type": "text", "text": "hello batch", "submit": False},
+                    {"type": "keys", "keys": ["ENTER"]},
+                ],
+                "wait_ms": 0,
+                "return_screen": True,
+                "return_ui_tree": True,
+            },
+        )
+        self.assertFalse(ok_res["isError"])
+        sc = ok_res["structuredContent"]
+        self.assertTrue(sc["ok"])
+        self.assertFalse(sc["aborted"])
+        self.assertEqual(sc["completed"], 6)
+        self.assertEqual(sc["total"], 6)
+        self.assertIn("screenshot", sc)
+        self.assertIn("ui_tree", sc)
+
+        # Stops on first error
+        err_res = await self._call(
+            "display_batch_actions",
+            {
+                "actions": [
+                    {"type": "tap", "x": 0.5, "y": 0.5, "normalized": True},
+                    {"type": "invalid_step"},
+                    {"type": "keys", "keys": ["HOME"]},
+                ]
+            },
+        )
+        self.assertTrue(err_res["isError"])
+        esc = err_res["structuredContent"]
+        self.assertFalse(esc["ok"])
+        self.assertEqual(esc["completed"], 1)
+        self.assertEqual(len(esc["steps"]), 2)
+        self.assertFalse(esc["steps"][1]["ok"])
+
+        # Reject empty or >20 actions
+        self.assertTrue((await self._call("display_batch_actions", {"actions": []}))["isError"])
+        too_many = [{"type": "wait", "ms": 0} for _ in range(21)]
+        self.assertTrue((await self._call("display_batch_actions", {"actions": too_many}))["isError"])
+
+    async def test_display_cancel_aborts_inflight_batch(self) -> None:
+        batch_task = asyncio.create_task(
+            self._call(
+                "display_batch_actions",
+                {
+                    "actions": [
+                        {"type": "tap", "x": 0.5, "y": 0.5, "normalized": True},
+                        {"type": "wait", "ms": 3000},
+                        {"type": "keys", "keys": ["HOME"]},
+                    ]
+                },
+            )
+        )
+        await asyncio.sleep(0.06)
+        cancel_res = await self._call("display_cancel", {})
+        self.assertFalse(cancel_res["isError"])
+        self.assertTrue(cancel_res["structuredContent"]["aborted"])
+        self.assertGreaterEqual(cancel_res["structuredContent"]["epoch"], 1)
+
+        batch_res = await asyncio.wait_for(batch_task, timeout=1.0)
+        self.assertFalse(batch_res["isError"])
+        bsc = batch_res["structuredContent"]
+        self.assertFalse(bsc["ok"])
+        self.assertTrue(bsc["aborted"])
+        self.assertEqual(bsc["completed"], 1)
+
+    async def test_display_annotate_store_ttl_cap_and_clear(self) -> None:
+        r_circle = await self._call(
+            "display_annotate",
+            {
+                "action": "add",
+                "id": "c1",
+                "type": "circle",
+                "x": 0.5,
+                "y": 0.3,
+                "radius": 0.08,
+                "color": "#00E5FF",
+                "stroke_width": 8,
+                "ttl_ms": 5000,
+            },
+        )
+        self.assertFalse(r_circle["isError"])
+        self.assertEqual(r_circle["structuredContent"]["active_count"], 1)
+
+        r_rect = await self._call(
+            "display_annotate",
+            {"action": "add", "id": "r1", "type": "rect", "x": 0.1, "y": 0.1, "x2": 0.4, "y2": 0.4},
+        )
+        self.assertFalse(r_rect["isError"])
+        r_arrow = await self._call(
+            "display_annotate",
+            {"action": "add", "id": "a1", "type": "arrow", "x": 0.2, "y": 0.8, "x2": 0.8, "y2": 0.2},
+        )
+        self.assertFalse(r_arrow["isError"])
+        r_text = await self._call(
+            "display_annotate",
+            {"action": "add", "id": "t1", "type": "text", "x": 0.5, "y": 0.7, "text": "Tap here"},
+        )
+        self.assertFalse(r_text["isError"])
+        self.assertEqual(r_text["structuredContent"]["active_count"], 4)
+
+        # Clear single
+        clr_one = await self._call("display_annotate", {"action": "clear", "id": "c1"})
+        self.assertFalse(clr_one["isError"])
+        self.assertEqual(clr_one["structuredContent"]["cleared"], 1)
+        self.assertEqual(clr_one["structuredContent"]["active_count"], 3)
+
+        # Clear all
+        clr_all = await self._call("display_annotate", {"action": "clear"})
+        self.assertFalse(clr_all["isError"])
+        self.assertEqual(clr_all["structuredContent"]["cleared"], 3)
+        self.assertEqual(clr_all["structuredContent"]["active_count"], 0)
+
+        # Validation errors
+        self.assertTrue((await self._call("display_annotate", {"type": "triangle", "x": 0.5, "y": 0.5}))["isError"])
+        self.assertTrue((await self._call("display_annotate", {"type": "circle", "x": 1.5, "y": 0.5}))["isError"])
+        self.assertTrue((await self._call("display_annotate", {"type": "rect", "x": 0.1, "y": 0.1}))["isError"])
+        self.assertTrue((await self._call("display_annotate", {"type": "text", "x": 0.1, "y": 0.1}))["isError"])
+        self.assertTrue((await self._call("display_annotate", {"type": "circle", "x": 0.1, "y": 0.1, "color": "red"}))["isError"])
+
+        # TTL expiration + 64-item cap on driver store
+        for i in range(70):
+            self.display.annotate(
+                annotation_type="circle",
+                x=0.5,
+                y=0.5,
+                annotation_id=f"cap_{i}",
+                ttl_ms=500,
+                now_ms=1000,
+            )
+        active = self.display.get_annotations("default", now_ms=1100)
+        self.assertEqual(len(active), 64)
+        self.assertEqual(active[0]["id"], "cap_6")
+        self.assertEqual(len(self.display.get_annotations("default", now_ms=1600)), 0)
 
 
 if __name__ == "__main__":

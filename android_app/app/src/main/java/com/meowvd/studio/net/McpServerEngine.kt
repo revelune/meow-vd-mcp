@@ -1,9 +1,14 @@
 package com.meowvd.studio.net
 
+import android.content.Context
 import com.meowvd.studio.model.ApprovalDecision
 import com.meowvd.studio.model.AuditEntry
 import com.meowvd.studio.model.HookEvent
 import com.meowvd.studio.model.PendingApproval
+import com.meowvd.studio.overlay.AnnotationItem
+import com.meowvd.studio.overlay.AnnotationManager
+import com.meowvd.studio.overlay.AnnotationOverlayService
+import com.meowvd.studio.overlay.AnnotationType
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -81,7 +86,8 @@ class McpServerEngine(
     private val allowProxiedProvider: () -> Boolean,
     private val targetFpsProvider: () -> Int,
     private val targetQualityProvider: () -> Int,
-    private val shellExecutor: suspend (String) -> Pair<Int, String>
+    private val shellExecutor: suspend (String) -> Pair<Int, String>,
+    private val overlayContext: Context? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -400,7 +406,8 @@ class McpServerEngine(
                         keepAwake = args["keep_awake"]?.jsonPrimitive?.booleanOrNull,
                         width = args["width"]?.jsonPrimitive?.intOrNull,
                         height = args["height"]?.jsonPrimitive?.intOrNull,
-                        dpi = args["dpi"]?.jsonPrimitive?.intOrNull
+                        dpi = args["dpi"]?.jsonPrimitive?.intOrNull,
+                        protectSensitive = args["protect_sensitive"]?.jsonPrimitive?.booleanOrNull
                     )
                     val w = res["width"]?.jsonPrimitive?.intOrNull
                     val h = res["height"]?.jsonPrimitive?.intOrNull
@@ -411,11 +418,70 @@ class McpServerEngine(
                     textToolResult(res.toString())
                 }
 
+                "display_sensitive_status" -> {
+                    val res = daemon.sensitiveStatus()
+                    recordAudit(name, "ok", "sensitive=${res["sensitive"]?.jsonPrimitive?.booleanOrNull}")
+                    textToolResult(res.toString())
+                }
+
+                "display_annotate" -> {
+                    val action = args["action"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: "add"
+                    if (action == "clear") {
+                        val id = args["id"]?.jsonPrimitive?.contentOrNull
+                        val removed = AnnotationManager.clear(id)
+                        val remaining = AnnotationManager.activeAnnotations().size
+                        if (remaining == 0 && overlayContext != null) {
+                            runCatching { AnnotationOverlayService.hide(overlayContext) }
+                        }
+                        recordAudit(name, "ok", "clear removed=$removed active=$remaining")
+                        textToolResult(
+                            buildJsonObject {
+                                put("ok", true)
+                                put("removed", removed)
+                                put("active", remaining)
+                            }.toString()
+                        )
+                    } else {
+                        val rawItems = args["items"]?.jsonArray
+                        val toAdd = mutableListOf<AnnotationItem>()
+                        if (rawItems != null) {
+                            for (el in rawItems) {
+                                val obj = el as? JsonObject ?: continue
+                                parseAnnotationItem(obj)?.let { toAdd.add(it) }
+                            }
+                        } else {
+                            parseAnnotationItem(args)?.let { toAdd.add(it) }
+                        }
+                        if (toAdd.isEmpty()) {
+                            return errorToolResult("No valid annotation item provided (expected type: circle|rect|arrow|text plus x,y)")
+                        }
+                        AnnotationManager.addBatch(toAdd)
+                        val hasPerm = overlayContext?.let { runCatching { AnnotationOverlayService.canDrawOverlays(it) }.getOrDefault(false) } ?: false
+                        val shown = if (overlayContext != null) {
+                            runCatching { AnnotationOverlayService.show(overlayContext) }.getOrDefault(false)
+                        } else {
+                            false
+                        }
+                        val activeCount = AnnotationManager.activeAnnotations().size
+                        recordAudit(name, "ok", "added=${toAdd.size} active=$activeCount shown=$shown")
+                        textToolResult(
+                            buildJsonObject {
+                                put("ok", true)
+                                put("added", toAdd.size)
+                                put("active", activeCount)
+                                put("overlay_shown", shown)
+                                put("overlay_permission", hasPerm)
+                            }.toString()
+                        )
+                    }
+                }
+
                 "display_screenshot" -> {
                     val shot = captureTrackedScreenshot(
                         format = args["format"]?.jsonPrimitive?.contentOrNull ?: "jpeg",
                         quality = args["quality"]?.jsonPrimitive?.intOrNull ?: targetQualityProvider(),
-                        maxDimension = args["max_dimension"]?.jsonPrimitive?.intOrNull ?: 1280
+                        maxDimension = args["max_dimension"]?.jsonPrimitive?.intOrNull ?: 1280,
+                        allowSensitive = args["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                     recordAudit(name, "ok", "${shot.frame.width}x${shot.frame.height} (${shot.frame.jpegBytes.size}B, changed=${shot.changed})")
                     buildJsonObject {
@@ -528,7 +594,8 @@ class McpServerEngine(
                         x = x,
                         y = y,
                         durationMs = (args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 50).coerceIn(10, 5000),
-                        count = (args["count"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 5)
+                        count = (args["count"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 5),
+                        allowSensitive = args["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                     recordAudit(name, "ok", "tap(${x.toInt()},${y.toInt()})")
                     buildActionResponse(res, args)
@@ -552,7 +619,8 @@ class McpServerEngine(
                         endX = ex,
                         endY = ey,
                         durationMs = (args["duration_ms"]?.jsonPrimitive?.intOrNull ?: 300).coerceIn(50, 5000),
-                        steps = (args["steps"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(2, 100)
+                        steps = (args["steps"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(2, 100),
+                        allowSensitive = args["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                     recordAudit(name, "ok", "swipe(${sx.toInt()},${sy.toInt()}->${ex.toInt()},${ey.toInt()})")
                     buildActionResponse(res, args)
@@ -573,7 +641,8 @@ class McpServerEngine(
                     val res = daemon.typeText(
                         text = text,
                         submit = args["submit"]?.jsonPrimitive?.booleanOrNull ?: false,
-                        clearFirst = args["clear_first"]?.jsonPrimitive?.booleanOrNull ?: false
+                        clearFirst = args["clear_first"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        allowSensitive = args["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                     recordAudit(name, "ok", "text(${text.length} chars)")
                     buildActionResponse(res, args)
@@ -730,8 +799,15 @@ class McpServerEngine(
                 else -> errorToolResult("Unknown tool: $name")
             }
         } catch (t: Throwable) {
-            recordAudit(name, "error", t.message ?: t.javaClass.simpleName)
-            errorToolResult("${t.javaClass.simpleName}: ${t.message}")
+            val rawMsg = t.message ?: t.javaClass.simpleName
+            if (SensitiveScreenGuard.isSensitiveBlockedMessage(rawMsg)) {
+                val guided = SensitiveScreenGuard.formatBlockedGuidance(rawMsg)
+                recordAudit(name, "blocked_sensitive", rawMsg.take(120))
+                errorToolResult(guided)
+            } else {
+                recordAudit(name, "error", rawMsg)
+                errorToolResult("${t.javaClass.simpleName}: $rawMsg")
+            }
         }
     }
 
@@ -858,12 +934,14 @@ class McpServerEngine(
     private suspend fun captureTrackedScreenshot(
         format: String = "jpeg",
         quality: Int = targetQualityProvider(),
-        maxDimension: Int = 1280
+        maxDimension: Int = 1280,
+        allowSensitive: Boolean = false
     ): TrackedScreenshot {
         val shot = daemon.captureScreenshot(
             format = format,
             quality = quality.coerceIn(10, 100),
-            maxDimension = maxDimension.coerceIn(240, 2560)
+            maxDimension = maxDimension.coerceIn(240, 2560),
+            allowSensitive = allowSensitive
         )
         if (shot.displayWidth > 0 && shot.displayHeight > 0) {
             updateCachedDisplaySize(shot.displayWidth, shot.displayHeight)
@@ -891,7 +969,8 @@ class McpServerEngine(
                         x = x,
                         y = y,
                         durationMs = (step["duration_ms"]?.jsonPrimitive?.intOrNull ?: 50).coerceIn(10, 5000),
-                        count = (step["count"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 5)
+                        count = (step["count"]?.jsonPrimitive?.intOrNull ?: 1).coerceIn(1, 5),
+                        allowSensitive = step["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                     true to "tap(${x.toInt()},${y.toInt()})"
                 }
@@ -914,7 +993,8 @@ class McpServerEngine(
                         endX = ex,
                         endY = ey,
                         durationMs = (step["duration_ms"]?.jsonPrimitive?.intOrNull ?: 300).coerceIn(50, 5000),
-                        steps = (step["steps"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(2, 100)
+                        steps = (step["steps"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(2, 100),
+                        allowSensitive = step["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                     true to "swipe(${sx.toInt()},${sy.toInt()}->${ex.toInt()},${ey.toInt()})"
                 }
@@ -933,7 +1013,8 @@ class McpServerEngine(
                     daemon.typeText(
                         text = text,
                         submit = step["submit"]?.jsonPrimitive?.booleanOrNull ?: false,
-                        clearFirst = step["clear_first"]?.jsonPrimitive?.booleanOrNull ?: false
+                        clearFirst = step["clear_first"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        allowSensitive = step["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
                     )
                     true to "text(${text.length} chars)"
                 }
@@ -987,12 +1068,19 @@ class McpServerEngine(
                 val shot = captureTrackedScreenshot(
                     format = args["format"]?.jsonPrimitive?.contentOrNull ?: "jpeg",
                     quality = args["quality"]?.jsonPrimitive?.intOrNull ?: targetQualityProvider(),
-                    maxDimension = args["max_dimension"]?.jsonPrimitive?.intOrNull ?: 1280
+                    maxDimension = args["max_dimension"]?.jsonPrimitive?.intOrNull ?: 1280,
+                    allowSensitive = args["allow_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
                 )
                 blocks.add(imageBlock(shot.frame))
                 blocks.add(textBlock(screenshotMetaJson(shot).toString()))
             }.onFailure { err ->
-                blocks.add(textBlock("""{"screen_error":"${err.message ?: err.javaClass.simpleName}"}"""))
+                val rawErr = err.message ?: err.javaClass.simpleName
+                val errText = if (SensitiveScreenGuard.isSensitiveBlockedMessage(rawErr)) {
+                    SensitiveScreenGuard.formatBlockedGuidance(rawErr)
+                } else {
+                    rawErr
+                }
+                blocks.add(textBlock(buildJsonObject { put("screen_error", errText) }.toString()))
             }
         }
 
@@ -1034,6 +1122,42 @@ class McpServerEngine(
     private fun textBlock(text: String): JsonObject = buildJsonObject {
         put("type", "text")
         put("text", text)
+    }
+
+    private fun parseAnnotationItem(obj: JsonObject): AnnotationItem? {
+        val typeRaw = obj["shape"]?.jsonPrimitive?.contentOrNull
+            ?: obj["type"]?.jsonPrimitive?.contentOrNull
+            ?: return null
+        val type = AnnotationType.fromWire(typeRaw) ?: return null
+        val x = obj["x"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: return null
+        val y = obj["y"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: return null
+        val x2 = obj["x2"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: x
+        val y2 = obj["y2"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: y
+        val radius = obj["radius"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: AnnotationManager.DEFAULT_RADIUS
+        val text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val color = obj["color"]?.jsonPrimitive?.contentOrNull ?: AnnotationManager.DEFAULT_COLOR_HEX
+        val strokeWidth = obj["stroke_width"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: AnnotationManager.DEFAULT_STROKE_WIDTH_PX
+        val normalized = obj["normalized"]?.jsonPrimitive?.booleanOrNull ?: true
+        val ttlMs = (obj["ttl_ms"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: AnnotationManager.DEFAULT_TTL_MS)
+            .coerceIn(AnnotationManager.MIN_TTL_MS, AnnotationManager.MAX_TTL_MS)
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        return AnnotationItem(
+            id = id,
+            type = type,
+            x = x,
+            y = y,
+            x2 = x2,
+            y2 = y2,
+            radius = radius,
+            text = text.take(AnnotationManager.MAX_TEXT_LENGTH),
+            colorHex = AnnotationManager.normalizeColorHex(color),
+            strokeWidthPx = strokeWidth.coerceIn(AnnotationManager.MIN_STROKE_WIDTH_PX, AnnotationManager.MAX_STROKE_WIDTH_PX),
+            normalized = normalized,
+            ttlMs = ttlMs,
+            createdAtMs = now,
+            expiresAtMs = now + ttlMs
+        )
     }
 
     private fun parseToolGroups(call: ApplicationCall): Set<String>? {
@@ -1146,7 +1270,7 @@ class McpServerEngine(
 
         addTool(
             "display_set_mode",
-            "Live-update virtual display resolution, dpi, rotation (auto-swaps portrait/landscape in place), screen_off, or keep_awake.",
+            "Live-update virtual display resolution, dpi, rotation (auto-swaps portrait/landscape in place), screen_off, keep_awake, or protect_sensitive.",
             buildJsonObject {
                 put("width", prop("integer", "New logical width in pixels (240-3840), resized in place"))
                 put("height", prop("integer", "New logical height in pixels (240-3840), resized in place"))
@@ -1154,6 +1278,36 @@ class McpServerEngine(
                 put("rotation", prop("integer", "Display rotation: 0, 90, 180, or 270 (swaps W/H on orientation change)"))
                 put("screen_off", prop("boolean", "Turn off physical panel while keeping VD alive"))
                 put("keep_awake", prop("boolean", "Keep virtual display awake"))
+                put("protect_sensitive", prop("boolean", "Enable/disable password, payment & banking screen guard (default true)"))
+            }
+        )
+
+        addTool(
+            "display_sensitive_status",
+            "Inspect whether the virtual display currently shows a sensitive screen (password field, payment, banking, lockscreen).",
+            buildJsonObject {},
+            readOnly = true
+        )
+
+        addTool(
+            "display_annotate",
+            "Draw or clear click-through Skydive-style overlay annotations (circle, rect, arrow, text bubble) with auto-fade TTL.",
+            buildJsonObject {
+                put("action", prop("string", "add or clear (default add)"))
+                put("id", prop("string", "Optional annotation ID (upsert on add; single clear on clear)"))
+                put("shape", prop("string", "circle, rect, arrow, or text"))
+                put("type", prop("string", "Alias for shape"))
+                put("x", prop("number", "Center/start X coordinate"))
+                put("y", prop("number", "Center/start Y coordinate"))
+                put("x2", prop("number", "End X coordinate for rect/arrow"))
+                put("y2", prop("number", "End Y coordinate for rect/arrow"))
+                put("radius", prop("number", "Circle radius (default 0.06 normalized)"))
+                put("text", prop("string", "Callout text label (max 240 chars)"))
+                put("color", prop("string", "Hex color #RRGGBB or #AARRGGBB (default #FF4D6D)"))
+                put("stroke_width", prop("number", "Stroke width in px (1-64, default 6)"))
+                put("normalized", prop("boolean", "Treat coordinates as 0.0-1.0 fractions (default true)"))
+                put("ttl_ms", prop("integer", "Auto-fade lifetime in ms (300-30000, default 4000)"))
+                put("items", prop("array", "Optional batch array of annotation objects for atomic add"))
             }
         )
 
@@ -1406,6 +1560,8 @@ class McpServerEngine(
             "display_diagnostics" to "display",
             "display_cancel" to "display",
             "display_batch_actions" to "display",
+            "display_sensitive_status" to "display",
+            "display_annotate" to "display",
             "input_tap" to "input",
             "input_swipe" to "input",
             "input_keys" to "input",

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -22,6 +24,14 @@ from PIL import Image, ImageDraw, ImageFont
 FRAME_TYPE_JSON = 0x01
 FRAME_TYPE_JPEG = 0x02
 MAX_FRAME_BYTES = 16 * 1024 * 1024
+MAX_ANNOTATIONS = 64
+MIN_ANNOTATION_TTL_MS = 300
+MAX_ANNOTATION_TTL_MS = 30000
+DEFAULT_ANNOTATION_TTL_MS = 4000
+DEFAULT_ANNOTATION_COLOR = "#FF4D6D"
+DEFAULT_ANNOTATION_STROKE_WIDTH = 6.0
+VALID_ANNOTATION_SHAPES = ("circle", "rect", "arrow", "text")
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 
 
 @dataclass
@@ -39,13 +49,17 @@ class ScreenshotMeta:
     mime_type: str
     byte_size: int
     timestamp_ms: int
+    changed: bool | None = None
+    sha256_prefix: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "screenshot_id": self.screenshot_id,
             "display_id": self.display_id,
             "image_width": self.image_width,
             "image_height": self.image_height,
+            "width": self.image_width,
+            "height": self.image_height,
             "display_width": self.display_width,
             "display_height": self.display_height,
             "scale": round(self.scale, 6),
@@ -54,8 +68,14 @@ class ScreenshotMeta:
             "rotation": self.rotation,
             "mime_type": self.mime_type,
             "byte_size": self.byte_size,
+            "bytes": self.byte_size,
             "timestamp_ms": self.timestamp_ms,
         }
+        if self.changed is not None:
+            out["changed"] = self.changed
+        if self.sha256_prefix is not None:
+            out["sha256_prefix"] = self.sha256_prefix
+        return out
 
 
 class DisplayDriver(ABC):
@@ -63,9 +83,170 @@ class DisplayDriver(ABC):
 
     def __init__(self) -> None:
         self._last_screenshots: dict[str, ScreenshotMeta] = {}
+        self._last_frame_hashes: dict[str, str] = {}
+        self._annotations: dict[str, list[dict[str, Any]]] = {}
 
     def get_last_screenshot(self, display_id: str = "default") -> ScreenshotMeta | None:
         return self._last_screenshots.get(display_id)
+
+    def record_frame_hash(self, display_id: str, raw: bytes, meta: ScreenshotMeta) -> ScreenshotMeta:
+        prefix = hashlib.sha256(raw).digest()[:8].hex()
+        prev = self._last_frame_hashes.get(display_id)
+        self._last_frame_hashes[display_id] = prefix
+        meta.sha256_prefix = prefix
+        meta.changed = (prev is None) or (prev != prefix)
+        return meta
+
+    def _prune_annotations(self, display_id: str, now_ms: int | None = None) -> list[dict[str, Any]]:
+        ts = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        items = self._annotations.get(display_id, [])
+        active = [item for item in items if int(item.get("expires_at_ms", 0)) > ts]
+        self._annotations[display_id] = active
+        return active
+
+    def get_annotations(self, display_id: str = "default", now_ms: int | None = None) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._prune_annotations(display_id, now_ms=now_ms)]
+
+    def _build_annotation_item(self, spec: dict[str, Any], now_ms: int) -> dict[str, Any]:
+        shape = str(spec.get("type") or spec.get("shape") or "").strip().lower()
+        if shape not in VALID_ANNOTATION_SHAPES:
+            raise ValueError(f"Unsupported annotation shape '{shape}'. Expected one of {VALID_ANNOTATION_SHAPES}.")
+        if spec.get("x") is None or spec.get("y") is None:
+            raise ValueError("Annotation requires numeric x and y coordinates.")
+        x = float(spec["x"])
+        y = float(spec["y"])
+        normalized = bool(spec.get("normalized", True))
+        if normalized and not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            raise ValueError(f"Normalized annotation coordinates must be in [0.0, 1.0], got ({x}, {y}).")
+
+        x2 = float(spec["x2"]) if spec.get("x2") is not None else None
+        y2 = float(spec["y2"]) if spec.get("y2") is not None else None
+        if shape in ("rect", "arrow"):
+            if x2 is None or y2 is None:
+                raise ValueError(f"Annotation shape '{shape}' requires x2 and y2.")
+            if normalized and not (0.0 <= x2 <= 1.0 and 0.0 <= y2 <= 1.0):
+                raise ValueError(f"Normalized annotation end coordinates must be in [0.0, 1.0], got ({x2}, {y2}).")
+        elif normalized and x2 is not None and y2 is not None:
+            if not (0.0 <= x2 <= 1.0 and 0.0 <= y2 <= 1.0):
+                raise ValueError(f"Normalized annotation end coordinates must be in [0.0, 1.0], got ({x2}, {y2}).")
+
+        raw_radius = spec.get("radius")
+        if raw_radius is not None:
+            radius = float(raw_radius)
+            if radius <= 0.0:
+                raise ValueError(f"Annotation radius must be positive, got {radius}.")
+        else:
+            radius = (0.05 if normalized else 40.0) if shape == "circle" else None
+
+        text = str(spec["text"]) if spec.get("text") is not None else None
+        if shape == "text" and not (text and text.strip()):
+            raise ValueError("Annotation shape 'text' requires non-empty text.")
+
+        color = str(spec.get("color") or DEFAULT_ANNOTATION_COLOR).strip()
+        if not _HEX_COLOR_RE.match(color):
+            raise ValueError(f"Invalid annotation color '{color}'. Use hex format like #FF4D6D.")
+
+        stroke_width = max(1.0, min(48.0, float(spec.get("stroke_width", DEFAULT_ANNOTATION_STROKE_WIDTH))))
+        ttl_ms = max(MIN_ANNOTATION_TTL_MS, min(MAX_ANNOTATION_TTL_MS, int(spec.get("ttl_ms", DEFAULT_ANNOTATION_TTL_MS))))
+        ann_id = str(spec.get("id") or f"ann_{secrets.token_hex(4)}")
+
+        return {
+            "id": ann_id,
+            "type": shape,
+            "x": x,
+            "y": y,
+            "x2": x2,
+            "y2": y2,
+            "radius": radius,
+            "text": text,
+            "color": color,
+            "stroke_width": stroke_width,
+            "normalized": normalized,
+            "ttl_ms": ttl_ms,
+            "created_at_ms": now_ms,
+            "expires_at_ms": now_ms + ttl_ms,
+        }
+
+    def annotate(
+        self,
+        *,
+        display_id: str = "default",
+        annotation_type: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        x2: float | None = None,
+        y2: float | None = None,
+        radius: float | None = None,
+        text: str | None = None,
+        color: str = DEFAULT_ANNOTATION_COLOR,
+        stroke_width: float = DEFAULT_ANNOTATION_STROKE_WIDTH,
+        normalized: bool = True,
+        ttl_ms: int = DEFAULT_ANNOTATION_TTL_MS,
+        annotation_id: str | None = None,
+        items: list[dict[str, Any]] | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        ts = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        active = self._prune_annotations(display_id, now_ms=ts)
+        specs: list[dict[str, Any]]
+        if items is not None:
+            if not isinstance(items, list) or not items:
+                raise ValueError("items must be a non-empty list of annotation objects.")
+            specs = items
+        else:
+            specs = [
+                {
+                    "id": annotation_id,
+                    "type": annotation_type,
+                    "x": x,
+                    "y": y,
+                    "x2": x2,
+                    "y2": y2,
+                    "radius": radius,
+                    "text": text,
+                    "color": color,
+                    "stroke_width": stroke_width,
+                    "normalized": normalized,
+                    "ttl_ms": ttl_ms,
+                }
+            ]
+        added: list[dict[str, Any]] = []
+        for spec in specs:
+            if not isinstance(spec, dict):
+                raise ValueError("Each annotation item must be an object.")
+            item = self._build_annotation_item(spec, ts)
+            active = [existing for existing in active if existing["id"] != item["id"]]
+            active.append(item)
+            added.append(dict(item))
+        if len(active) > MAX_ANNOTATIONS:
+            active = active[-MAX_ANNOTATIONS:]
+        self._annotations[display_id] = active
+        return {
+            "ok": True,
+            "action": "add",
+            "display_id": display_id,
+            "added": added,
+            "active_count": len(active),
+            "annotations": [dict(a) for a in active],
+        }
+
+    def clear_annotations(self, display_id: str = "default", annotation_id: str | None = None) -> dict[str, Any]:
+        active = self._prune_annotations(display_id)
+        if annotation_id:
+            remaining = [item for item in active if item["id"] != annotation_id]
+            cleared = len(active) - len(remaining)
+            self._annotations[display_id] = remaining
+        else:
+            cleared = len(active)
+            remaining = []
+            self._annotations[display_id] = []
+        return {
+            "ok": True,
+            "action": "clear",
+            "display_id": display_id,
+            "cleared": cleared,
+            "active_count": len(remaining),
+        }
 
     def resolve_coordinates(
         self,
@@ -81,6 +262,10 @@ class DisplayDriver(ABC):
     ) -> dict[str, Any]:
         last = self._last_screenshots.get(display_id)
         eff_space = coordinate_space or ("image" if last is not None else "display")
+        if eff_space == "screenshot_px":
+            eff_space = "image"
+        elif eff_space == "display_px":
+            eff_space = "display"
         geom_changed = False
         used_sid: str | None = None
 
@@ -120,6 +305,18 @@ class DisplayDriver(ABC):
             "mapped_display_y": dy,
             "display_width": display_width,
             "display_height": display_height,
+        }
+
+    async def sensitive_status(self, display_id: str = "default") -> dict[str, Any]:
+        return {
+            "display_id": display_id,
+            "sensitive": False,
+            "protect_sensitive": True,
+            "reason": "",
+            "package_name": "",
+            "activity": "",
+            "has_password_field": False,
+            "supported": False,
         }
 
     @abstractmethod
@@ -198,6 +395,10 @@ class MockDisplayDriver(DisplayDriver):
         self.typed_text: str = "Hello from Meow-VD-MCP!"
         self.last_action_text: str = "Virtual display ready (Mock mode)"
         self.last_tap: tuple[int, int, float] | None = None
+        self.screen_off = False
+        self.keep_awake = True
+        self.protect_sensitive = True
+        self.state_seq = 0
         self.frame_seq = 0
 
     def _effective_dims(self) -> tuple[int, int]:
@@ -217,9 +418,10 @@ class MockDisplayDriver(DisplayDriver):
             self.backend = str(kwargs["backend"]).lower()
             self.active_backend = "VDM" if self.backend in ("auto", "vdm") else "LEGACY"
             self.display_group_id = 7 if self.active_backend == "VDM" else 2
-        if self.state == "DESTROYED" or kwargs.get("force_create"):
+        if self.state == "DESTROYED" or kwargs.get("force_create") or kwargs.get("recreate"):
             self.state = "ON"
             created = True
+        self.state_seq += 1
         w, h = self._effective_dims()
         return {
             "display_id": self.display_id,
@@ -256,12 +458,19 @@ class MockDisplayDriver(DisplayDriver):
                 self.dpi = int(kwargs["dpi"])
             if kwargs.get("rotation") is not None:
                 self.rotation = int(kwargs["rotation"]) % 360
+            if kwargs.get("screen_off") is not None:
+                self.screen_off = bool(kwargs["screen_off"])
+            if kwargs.get("keep_awake") is not None:
+                self.keep_awake = bool(kwargs["keep_awake"])
+            if kwargs.get("protect_sensitive") is not None:
+                self.protect_sensitive = bool(kwargs["protect_sensitive"])
             if kwargs.get("backend"):
                 self.backend = str(kwargs["backend"]).lower()
                 self.active_backend = "VDM" if self.backend in ("auto", "vdm") else "LEGACY"
                 self.display_group_id = 7 if self.active_backend == "VDM" else 2
                 recreated = True
             self.state = "ON"
+        self.state_seq += 1
         w, h = self._effective_dims()
         return {
             "display_id": self.display_id,
@@ -271,6 +480,9 @@ class MockDisplayDriver(DisplayDriver):
             "height": h,
             "dpi": self.dpi,
             "rotation": self.rotation,
+            "screen_off": self.screen_off,
+            "keep_awake": self.keep_awake,
+            "protect_sensitive": self.protect_sensitive,
             "backend_active": self.active_backend,
             "recreated": recreated,
         }
@@ -292,15 +504,14 @@ class MockDisplayDriver(DisplayDriver):
 
         # Status bar
         draw.rectangle([0, 0, w, 46], fill=(18, 20, 28))
-        now_str = time.strftime("%H:%M:%S")
-        draw.text((18, 16), f"{now_str}  •  VD #{self.android_display_id} ({self.active_backend})", fill=(228, 228, 236), font=font)
+        draw.text((18, 16), f"VD #{self.android_display_id} ({self.active_backend})", fill=(228, 228, 236), font=font)
         draw.text((w - 135, 16), f"{w}x{h} · G{self.display_group_id}", fill=(52, 211, 153), font=font)
 
         # App header card
         draw.rounded_rectangle([24, 70, w - 24, 175], radius=18, fill=(24, 27, 38), outline=(56, 62, 82), width=2)
         draw.text((44, 90), f"ACTIVE APP: {self.current_package}", fill=(52, 211, 153), font=font)
         draw.text((44, 118), f"LAST EVENT: {self.last_action_text[:54]}", fill=(230, 232, 240), font=font)
-        draw.text((44, 144), f"FRAME #{self.frame_seq}  •  PINNED: {len(self.pinned_packages)}", fill=(148, 163, 184), font=font)
+        draw.text((44, 144), f"STATE #{self.state_seq}  •  PINNED: {len(self.pinned_packages)}", fill=(148, 163, 184), font=font)
 
         # Interactive app tiles grid
         tiles = self._APPS[1:5]
@@ -389,6 +600,7 @@ class MockDisplayDriver(DisplayDriver):
             byte_size=len(raw),
             timestamp_ms=int(time.time() * 1000),
         )
+        self.record_frame_hash(display_id, raw, meta)
         self._last_screenshots[display_id] = meta
         return raw, meta
 
@@ -461,6 +673,7 @@ class MockDisplayDriver(DisplayDriver):
         )
         dx, dy = mapped["mapped_display_x"], mapped["mapped_display_y"]
         self.last_tap = (dx, dy, time.time())
+        self.state_seq += 1
         self.last_action_text = f"TAP ({dx}, {dy}) count={kwargs.get('count', 1)}"
 
         # Interactive tile hit-test
@@ -474,7 +687,7 @@ class MockDisplayDriver(DisplayDriver):
             "ok": True,
             "display_id": display_id,
             **mapped,
-            "duration_ms": int(kwargs.get("press_duration_ms", 50)),
+            "duration_ms": int(kwargs.get("duration_ms", kwargs.get("press_duration_ms", 50))),
         }
 
     async def swipe(self, start_x: float, start_y: float, end_x: float, end_y: float, **kwargs: Any) -> dict[str, Any]:
@@ -495,6 +708,7 @@ class MockDisplayDriver(DisplayDriver):
             display_width=w, display_height=h, rotation=self.rotation,
         )
         self.last_tap = (m2["mapped_display_x"], m2["mapped_display_y"], time.time())
+        self.state_seq += 1
         self.last_action_text = f"SWIPE ({m1['mapped_display_x']},{m1['mapped_display_y']})->({m2['mapped_display_x']},{m2['mapped_display_y']})"
         return {
             "ok": True,
@@ -511,6 +725,7 @@ class MockDisplayDriver(DisplayDriver):
         display_id = str(kwargs.get("display_id", "default"))
         if any(k.lower() in ("home", "keycode_home") for k in keys):
             self.current_package = "com.android.launcher3"
+        self.state_seq += 1
         self.last_action_text = f"KEYS: {', '.join(keys)}"
         return {"ok": True, "display_id": display_id, "dispatched_keycodes": list(keys)}
 
@@ -522,6 +737,7 @@ class MockDisplayDriver(DisplayDriver):
             self.typed_text = text
         is_ascii = all(32 <= ord(c) <= 126 or c in "\n\t" for c in text)
         strategy = "ime" if is_ascii else "clipboard"
+        self.state_seq += 1
         self.last_action_text = f"TEXT ({strategy}): {text[:28]}"
         return {
             "ok": True,
@@ -552,6 +768,7 @@ class MockDisplayDriver(DisplayDriver):
         self.current_package = pkg
         if kwargs.get("pin_to_display") and pkg not in self.pinned_packages:
             self.pinned_packages.append(pkg)
+        self.state_seq += 1
         self.last_action_text = f"LAUNCH: {pkg}"
         return {
             "ok": True,
@@ -575,6 +792,18 @@ class MockDisplayDriver(DisplayDriver):
             "pinned_packages": list(self.pinned_packages),
         }
 
+    async def sensitive_status(self, display_id: str = "default") -> dict[str, Any]:
+        return {
+            "display_id": display_id,
+            "sensitive": False,
+            "protect_sensitive": self.protect_sensitive,
+            "reason": "",
+            "package_name": self.current_package,
+            "activity": ".MainActivity",
+            "has_password_field": False,
+            "driver": "mock",
+        }
+
     async def diagnostics(self, display_id: str = "default") -> dict[str, Any]:
         w, h = self._effective_dims()
         last = self._last_screenshots.get(display_id)
@@ -587,6 +816,9 @@ class MockDisplayDriver(DisplayDriver):
             "height": h,
             "dpi": self.dpi,
             "rotation": self.rotation,
+            "screen_off": self.screen_off,
+            "keep_awake": self.keep_awake,
+            "protect_sensitive": self.protect_sensitive,
             "focused_package": self.current_package,
             "focused_window": f"{self.current_package}/.MainActivity",
             "ime_active": True,
@@ -597,6 +829,7 @@ class MockDisplayDriver(DisplayDriver):
             "last_frame_latency_ms": 8,
             "last_screenshot": last.to_dict() if last else None,
             "pinned_packages": list(self.pinned_packages),
+            "active_annotations": len(self._prune_annotations(display_id)),
             "hyperos_checks": {
                 "persist_security_adbinput": "1 (simulated)",
                 "allows_content_mode_switch": False,
@@ -684,7 +917,8 @@ class AndroidDaemonDriver(DisplayDriver):
         return res
 
     async def set_mode(self, **kwargs: Any) -> dict[str, Any]:
-        res = await self._rpc("display.set_mode", kwargs)
+        params = {k: v for k, v in kwargs.items() if v is not None}
+        res = await self._rpc("display.set_mode", params)
         if "width" in res and "height" in res:
             self._cached_dims = (int(res["width"]), int(res["height"]), int(res.get("rotation", 0)))
         return res
@@ -702,10 +936,10 @@ class AndroidDaemonDriver(DisplayDriver):
             {"display_id": display_id, "format": fmt, "quality": quality, "max_dimension": max_dimension},
         )
         raw = base64.b64decode(res["data_base64"])
-        dw = int(res["display_width"])
-        dh = int(res["display_height"])
-        iw = int(res["image_width"])
-        ih = int(res["image_height"])
+        iw = int(res.get("image_width", res.get("width", self._cached_dims[0])))
+        ih = int(res.get("image_height", res.get("height", self._cached_dims[1])))
+        dw = int(res.get("display_width", self._cached_dims[0] or iw))
+        dh = int(res.get("display_height", self._cached_dims[1] or ih))
         rot = int(res.get("rotation", 0))
         self._cached_dims = (dw, dh, rot)
         meta = ScreenshotMeta(
@@ -715,14 +949,15 @@ class AndroidDaemonDriver(DisplayDriver):
             image_height=ih,
             display_width=dw,
             display_height=dh,
-            scale=iw / float(dw),
-            scale_x=iw / float(dw),
-            scale_y=ih / float(dh),
+            scale=iw / float(max(1, dw)),
+            scale_x=iw / float(max(1, dw)),
+            scale_y=ih / float(max(1, dh)),
             rotation=rot,
             mime_type=res.get("mime_type", f"image/{fmt}"),
             byte_size=len(raw),
             timestamp_ms=int(res.get("timestamp_ms", time.time() * 1000)),
         )
+        self.record_frame_hash(display_id, raw, meta)
         self._last_screenshots[display_id] = meta
         return raw, meta
 
@@ -739,16 +974,17 @@ class AndroidDaemonDriver(DisplayDriver):
             screenshot_id=kwargs.get("screenshot_id"),
             display_width=dw, display_height=dh, rotation=rot,
         )
+        dur_ms = int(kwargs.get("duration_ms", kwargs.get("press_duration_ms", 50)))
         await self._rpc(
             "input.tap",
             {
                 "x": mapped["mapped_display_x"],
                 "y": mapped["mapped_display_y"],
                 "count": int(kwargs.get("count", 1)),
-                "press_duration_ms": int(kwargs.get("press_duration_ms", 50)),
+                "press_duration_ms": dur_ms,
             },
         )
-        return {"ok": True, "display_id": display_id, **mapped, "duration_ms": int(kwargs.get("press_duration_ms", 50))}
+        return {"ok": True, "display_id": display_id, **mapped, "duration_ms": dur_ms}
 
     async def swipe(self, start_x: float, start_y: float, end_x: float, end_y: float, **kwargs: Any) -> dict[str, Any]:
         display_id = str(kwargs.get("display_id", "default"))
@@ -797,6 +1033,31 @@ class AndroidDaemonDriver(DisplayDriver):
 
     async def pin_app(self, package_name: str, pinned: bool, display_id: str = "default") -> dict[str, Any]:
         return await self._rpc("app.pin", {"package_name": package_name, "pinned": pinned, "display_id": display_id})
+
+    async def sensitive_status(self, display_id: str = "default") -> dict[str, Any]:
+        try:
+            res = await self._rpc("display.sensitive_status", {"display_id": display_id})
+            return {
+                "display_id": display_id,
+                "sensitive": bool(res.get("sensitive", False)),
+                "reason": str(res.get("reason", "")),
+                "package_name": str(res.get("package_name", "")),
+                "activity": str(res.get("activity", "")),
+                "has_password_field": bool(res.get("has_password_field", False)),
+                "supported": True,
+                **{k: v for k, v in res.items() if k not in ("display_id", "sensitive", "reason", "package_name", "activity", "has_password_field")},
+            }
+        except Exception as exc:
+            return {
+                "display_id": display_id,
+                "sensitive": False,
+                "reason": "",
+                "package_name": "",
+                "activity": "",
+                "has_password_field": False,
+                "supported": False,
+                "error": str(exc),
+            }
 
     async def diagnostics(self, display_id: str = "default") -> dict[str, Any]:
         return await self._rpc("display.diagnostics", {"display_id": display_id})

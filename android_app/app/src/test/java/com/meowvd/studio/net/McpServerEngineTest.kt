@@ -69,6 +69,9 @@ class McpServerEngineTest {
                                     val rot = reqObj["params"]?.jsonObject?.get("rotation")?.jsonPrimitive?.int ?: 90
                                     writeJson(out, """{"id":$id,"result":{"ok":true,"resized":true,"width":$w,"height":$h,"dpi":$dpi,"rotation":$rot}}""")
                                 }
+                                "display.sensitive_status" -> {
+                                    writeJson(out, """{"id":$id,"result":{"sensitive":false,"reason":"ok","package_name":"com.android.settings","activity":"Settings","has_password_field":false}}""")
+                                }
                                 "input.tap", "input.swipe", "input.keys", "input.text" -> {
                                     writeJson(out, """{"id":$id,"result":{"ok":true,"method":"$method"}}""")
                                 }
@@ -118,7 +121,7 @@ class McpServerEngineTest {
                 payload = """{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"""
             )
             val tools = listResp["result"]!!.jsonObject["tools"]!!.jsonArray
-            assertEquals(21, tools.size)
+            assertEquals(23, tools.size)
             val tapTool = tools.first { it.jsonObject["name"]!!.jsonPrimitive.content == "input_tap" }.jsonObject
             val tapProps = tapTool["inputSchema"]!!.jsonObject["properties"]!!.jsonObject
             assertTrue(tapProps.containsKey("x"))
@@ -203,6 +206,40 @@ class McpServerEngineTest {
             assertEquals(1280, modeObj["width"]!!.jsonPrimitive.int)
             assertEquals(720, modeObj["height"]!!.jsonPrimitive.int)
             assertEquals(90, modeObj["rotation"]!!.jsonPrimitive.int)
+
+            // 8. Sensitive status check
+            val sensResp = postMcp(
+                port = mcpPort,
+                token = token,
+                payload = """{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"display_sensitive_status","arguments":{}}}"""
+            )
+            val sensText = sensResp["result"]!!.jsonObject["content"]!!.jsonArray[0]
+                .jsonObject["text"]!!.jsonPrimitive.content
+            val sensObj = json.parseToJsonElement(sensText).jsonObject
+            assertFalse(sensObj["sensitive"]!!.jsonPrimitive.boolean)
+
+            // 9. Annotation overlay add + clear (pure JVM manager works without Android Context)
+            val annAddResp = postMcp(
+                port = mcpPort,
+                token = token,
+                payload = """{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"display_annotate","arguments":{"action":"add","shape":"circle","x":0.5,"y":0.5,"radius":0.08,"text":"Tap here","color":"#00E5FF","ttl_ms":4000}}}"""
+            )
+            val annAddObj = json.parseToJsonElement(
+                annAddResp["result"]!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+            ).jsonObject
+            assertTrue(annAddObj["ok"]!!.jsonPrimitive.boolean)
+            assertEquals(1, annAddObj["added"]!!.jsonPrimitive.int)
+
+            val annClearResp = postMcp(
+                port = mcpPort,
+                token = token,
+                payload = """{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"display_annotate","arguments":{"action":"clear"}}}"""
+            )
+            val annClearObj = json.parseToJsonElement(
+                annClearResp["result"]!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+            ).jsonObject
+            assertTrue(annClearObj["ok"]!!.jsonPrimitive.boolean)
+            assertEquals(0, annClearObj["active"]!!.jsonPrimitive.int)
         } finally {
             running.set(false)
             engine.stop()
